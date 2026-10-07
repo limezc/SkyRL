@@ -57,8 +57,8 @@ class TestCollatedPackedRows:
         for segment in segments:
             assert not segment[int(segment.count_nonzero()) :].any()
 
-    def test_mbs2_tp4_multisubseq_loss_mask_is_zero_at_alignment_pad(self):
-        """The collator zeros ``loss_mask`` at every TP-alignment pad slot
+    def test_mbs2_tp4_multisubseq_loss_mask_is_zero_at_padding(self):
+        """The collator zeros ``loss_mask`` at every padding slot
         inside the row. The packed-logprob scatter leaves alignment pads at
         zero, and the loss formula masks those positions out.
 
@@ -109,7 +109,7 @@ class TestCollatedPackedRows:
         ]
         batch = trainer.collate_batch(examples, batch_size=4)
 
-        # The collator MUST zero loss_mask at every TP-alignment pad position
+        # The collator MUST zero loss_mask at every pad position
         # inside each row. We verify this directly: at any row column where
         # attention_mask=0 (i.e. an alignment pad), loss_mask must be 0.
         for r in range(batch.batch_size):
@@ -120,6 +120,6 @@ class TestCollatedPackedRows:
             # every position with attn=0 must have loss_mask=0.
             zero_attn_positions = (attn[:row_len] == 0).nonzero(as_tuple=True)[0]
             assert (lm[zero_attn_positions] == 0).all(), (
-                f"row {r}: loss_mask is non-zero at TP-alignment pad slots "
+                f"row {r}: loss_mask is non-zero at pad slots "
                 f"{zero_attn_positions.tolist()}: {lm[zero_attn_positions].tolist()}"
             )

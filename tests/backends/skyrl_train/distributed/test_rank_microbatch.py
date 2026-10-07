@@ -17,7 +17,8 @@ pytest.importorskip("megatron.core")
 from megatron.core.transformer.moe.router_replay import RouterReplay  # noqa: E402
 
 from skyrl.backends.skyrl_train.distributed.megatron.packing_utils import (  # noqa: E402
-    get_packed_seq_align_size,
+    get_packing_align_size_sequence,
+    get_packing_align_size_total,
 )
 from skyrl.backends.skyrl_train.distributed.megatron.rank_microbatch import (  # noqa: E402
     _UPLOAD_ALIGNMENT,
@@ -235,8 +236,10 @@ def test_router_padding_mask_is_sequence_parallel_chunked(model_scatters):
 def test_fp8_alignment_of_packed_segments():
     host = _host()
     microbatch = build_rank_microbatch(host, *_view(fp8_enabled=True, fp8_recipe="delayed"))
-    align = get_packed_seq_align_size(1, 1, fp8_enabled=True, fp8_recipe="delayed")
-    padded = [n + (-n % align) for n in host.attention_mask.sum(1).tolist()]
+    sequence_align = get_packing_align_size_sequence(1, 1)
+    padded = [n + (-n % sequence_align) for n in host.attention_mask.sum(1).tolist()]
+    # FP8 aligns only the aggregate stream, on the last segment.
+    padded[-1] += -sum(padded) % get_packing_align_size_total(1, 1, fp8_enabled=True, fp8_recipe="delayed")
     assert microbatch.loss_inputs.cu_seqlens_padded.tolist() == cu_seqlens_from_lengths(padded).tolist()
 
 

@@ -4,7 +4,8 @@ import torch
 
 from skyrl.backends.skyrl_train.distributed.megatron import token_metadata
 from skyrl.backends.skyrl_train.distributed.megatron.packing_utils import (
-    get_packed_seq_align_size,
+    get_packing_align_size_sequence,
+    get_packing_align_size_total,
 )
 from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import (
     TokenLayout,
@@ -13,28 +14,29 @@ from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import (
 from skyrl.backends.skyrl_train.utils.routed_experts import RoutedExpertTrace
 
 
-def _align(monkeypatch, packed: int = 1, unpacked: int = 1) -> None:
-    """Fix the packed per-segment and the unpacked row alignment."""
-    monkeypatch.setattr(token_metadata, "get_packed_seq_align_size", lambda *args, **kwargs: packed)
+def _align(monkeypatch, sequence: int = 1, total: int = 1, unpacked: int = 1) -> None:
+    """Fix the packed per-segment and aggregate alignments and the unpacked row alignment."""
+    monkeypatch.setattr(token_metadata, "get_packing_align_size_sequence", lambda *args, **kwargs: sequence)
+    monkeypatch.setattr(token_metadata, "get_packing_align_size_total", lambda *args, **kwargs: total)
     monkeypatch.setattr(token_metadata, "get_unpacked_seq_align_size", lambda *args, **kwargs: unpacked)
 
 
 def test_rows_place_their_real_tokens_into_one_packed_layout(monkeypatch):
-    _align(monkeypatch, packed=4)
+    _align(monkeypatch, total=4)
     attention_mask = torch.tensor([[0, 1, 1, 1], [0, 0, 1, 1]])
     router_mask = torch.tensor([[1, 0, 0, 1], [1, 1, 0, 0]], dtype=torch.bool)
 
     layout = TokenLayout.build(attention_mask, packed=True, tp_size=1)
 
-    # Every segment is padded to the alignment.
-    assert layout.cu_seqlens_padded.tolist() == [0, 4, 8]
-    assert layout.ordinals.tolist() == [[0, 1, 2, -1, 3, 4, -1, -1]]
-    assert layout.place(router_mask, True).tolist() == [[False, False, True, True, False, False, True, True]]
-    assert layout.padding_mask.tolist() == [[False, False, False, True, False, False, True, True]]
+    # Only the aggregate stream is padded to the alignment, on the last segment.
+    assert layout.cu_seqlens_padded.tolist() == [0, 3, 8]
+    assert layout.ordinals.tolist() == [[0, 1, 2, 3, 4, -1, -1, -1]]
+    assert layout.place(router_mask, True).tolist() == [[False, False, True, False, False, True, True, True]]
+    assert layout.padding_mask.tolist() == [[False] * 5 + [True] * 3]
 
 
 def test_packed_layout_places_next_tokens_and_scatters_predictions_back(monkeypatch):
-    _align(monkeypatch, packed=4)
+    _align(monkeypatch, total=4)
     attention_mask = torch.tensor([[0, 1, 1, 1], [0, 0, 1, 1]])
     metadata = torch.tensor([[0, 10, 11, 12], [0, 0, 20, 21]], dtype=torch.int32)
     layout = TokenLayout.build(attention_mask, packed=True, tp_size=1)
@@ -45,24 +47,36 @@ def test_packed_layout_places_next_tokens_and_scatters_predictions_back(monkeypa
     # Integer indices, computed on the host: scattering on the device takes no boolean mask, so no sync.
     assert {scatter.positions.dtype, scatter.rows.dtype, scatter.cols.dtype} == {torch.int64}
 
-    assert aligned.tolist() == [[11, 12, -1, -1, 21, -1, -1, -1]]
-    assert layout.next_token_mask().tolist() == [[True, True, False, False, True, False, False, False]]
-    # Position t predicts token t + 1: the predictions of packed positions 0, 1 and 4.
-    assert batch_values.tolist() == [[0.0, 1.0, 2.0], [0.0, 0.0, 5.0]]
+    assert aligned.tolist() == [[11, 12, -1, 21, -1, -1, -1, -1]]
+    assert layout.next_token_mask().tolist() == [[True, True, False, True] + [False] * 4]
+    # Position t predicts token t + 1: the predictions of packed positions 0, 1 and 3.
+    assert batch_values.tolist() == [[0.0, 1.0, 2.0], [0.0, 0.0, 4.0]]
 
 
-def test_cp_fp8_segments_are_each_padded_to_the_fp8_alignment():
+def test_cp_layout_keeps_per_sequence_gaps_and_one_fp8_tail():
     attention_mask = torch.tensor([[1, 1, 1, 1, 1, 1], [0, 1, 1, 1, 1, 1]])
-    align = get_packed_seq_align_size(1, 2, fp8_enabled=True)
 
     layout = TokenLayout.build(attention_mask, packed=True, tp_size=1, cp_size=2, fp8_enabled=True)
 
-    assert layout.cu_seqlens_padded.tolist() == [0, align, 2 * align]
-    assert layout.ordinals.shape == (1, align)
+    # Each segment pads to the CP alignment (4); the FP8 tail (32) lands once, on the last segment.
+    assert layout.cu_seqlens_padded.tolist() == [0, 8, 32]
+    assert layout.ordinals.shape == (1, 16)
+
+
+def test_tp_fp8_sub_sequences_pack_contiguously_with_one_tail():
+    sub_seq_lengths = [[7, 5], [3, 11]]
+    ids = _collated_ids(sub_seq_lengths, get_packing_align_size_sequence(4, 1))
+    total = get_packing_align_size_total(4, 1, fp8_enabled=True)
+
+    layout = TokenLayout.build(ids != 0, packed=True, tp_size=4, sub_seq_lengths=sub_seq_lengths, fp8_enabled=True)
+
+    # Without CP, segments are contiguous; TP and FP8 align only the aggregate stream.
+    assert layout.cu_seqlens_padded.tolist() == [0, 7, 12, 15, total]
+    assert layout.place(ids, 0).squeeze(0).tolist() == list(range(1, 27)) + [0] * (total - 26)
 
 
 def test_cp_ranks_hold_a_front_and_a_mirrored_back_chunk_of_each_segment(monkeypatch):
-    _align(monkeypatch, packed=8)
+    _align(monkeypatch, sequence=8, total=8)
     attention_mask = torch.tensor([[1] * 7, [0, 0, 0, 1, 1, 1, 1]])
     ids = torch.arange(14).reshape(2, 7)
     layouts = [TokenLayout.build(attention_mask, packed=True, tp_size=1, cp_size=2, cp_rank=r) for r in (0, 1)]
@@ -75,7 +89,7 @@ def test_cp_ranks_hold_a_front_and_a_mirrored_back_chunk_of_each_segment(monkeyp
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_per_token_rows_place_from_their_ordinals(monkeypatch, packed):
-    _align(monkeypatch, packed=4, unpacked=4)
+    _align(monkeypatch, sequence=4, unpacked=4)
     attention_mask = torch.tensor([[0, 1, 1, 1], [0, 0, 1, 1]])
     rows = torch.tensor([10, 11, 12, 20, 21], dtype=torch.int32)
     layout = TokenLayout.build(attention_mask, packed=packed, tp_size=1)
@@ -103,7 +117,7 @@ def test_unpacked_layout_restores_canonical_rows(monkeypatch):
 
 
 def test_sub_sequences_are_segments_at_the_collator_row_offsets(monkeypatch):
-    _align(monkeypatch, packed=4)
+    _align(monkeypatch, sequence=4, total=4)
     ids = torch.tensor([[1, 2, 0, 0, 3, 4, 5, 0]])
     attention_mask = ids != 0
     layout = TokenLayout.build(attention_mask, packed=True, tp_size=1, sub_seq_lengths=[[2, 3]])
@@ -272,9 +286,9 @@ def test_unpacked_layout_honors_extra_seq_align(monkeypatch):
     assert aligned.ordinals.shape == (2, 256)
 
 
-def _collated_ids(sub_seq_lengths, align):
+def _collated_ids(sub_seq_lengths, sequence_align):
     """Rows as the packed collator lays them out: sub-sequences at aligned offsets, unique nonzero ids."""
-    width = max(sum(length + (-length % align) for length in lengths) for lengths in sub_seq_lengths)
+    width = max(sum(length + (-length % sequence_align) for length in lengths) for lengths in sub_seq_lengths)
     ids = torch.zeros((len(sub_seq_lengths), width), dtype=torch.long)
     next_id = 1
     for row, lengths in enumerate(sub_seq_lengths):
@@ -282,7 +296,7 @@ def _collated_ids(sub_seq_lengths, align):
         for length in lengths:
             ids[row, offset : offset + length] = torch.arange(next_id, next_id + length)
             next_id += length
-            offset += length + (-length % align)
+            offset += length + (-length % sequence_align)
     return ids
 
 
@@ -298,7 +312,7 @@ def _collated_ids(sub_seq_lengths, align):
     ],
 )
 def test_cp_shards_reassemble_into_the_full_packed_stream(tp_size, cp_size, sub_seq_lengths, fp8_enabled):
-    ids = _collated_ids(sub_seq_lengths, get_packed_seq_align_size(tp_size, cp_size, fp8_enabled=fp8_enabled))
+    ids = _collated_ids(sub_seq_lengths, get_packing_align_size_sequence(tp_size, cp_size))
     layouts = [
         TokenLayout.build(
             ids != 0,

@@ -11,7 +11,8 @@ import torch
 
 from skyrl.backends.skyrl_train.distributed.megatron.packing_utils import (
     get_cp_chunk_token_align,
-    get_packed_seq_align_size,
+    get_packing_align_size_sequence,
+    get_packing_align_size_total,
     get_unpacked_seq_align_size,
 )
 from skyrl.backends.skyrl_train.utils.packed_ragged_tensor import RaggedRows
@@ -64,7 +65,8 @@ class TokenLayout:
     ) -> "TokenLayout":
         """Lay out ``attention_mask``'s real tokens for one rank.
 
-        Packed, every segment is padded to the TP / CP / FP8 alignment (``get_packed_seq_align_size``).
+        Packed, every segment is padded to the CP / SP alignment (``get_packing_align_size_sequence``) and
+        the last one also to the aggregate TP / FP8 alignment (``get_packing_align_size_total``).
         ``sub_seq_lengths`` (packed only) names the sub-sequences of each row, at the collator's
         aligned row offsets; otherwise a row's attended tokens are its one segment. ``seq_align``
         (unpacked only) additionally rounds the width up to a multiple of it, combined with the TP / FP8
@@ -72,11 +74,6 @@ class TokenLayout:
         """
         mask = attention_mask.to(torch.bool)
         batch, seq = mask.shape
-        align = (
-            get_packed_seq_align_size(tp_size, cp_size, fp8_enabled=fp8_enabled, fp8_recipe=fp8_recipe)
-            if packed
-            else None
-        )
         if packed and sub_seq_lengths is not None:
             if cp_size > 1 and get_cp_chunk_token_align() != 1:
                 # The controller's collator lays sub-sequences out without the model's chunk alignment.
@@ -84,7 +81,9 @@ class TokenLayout:
                     "Mini-batch packing (sub_seq_lengths) under context parallelism does not support models "
                     "that align CP chunks to token blocks (e.g. Qwen4Exp)."
                 )
-            source, lengths = _sub_sequence_tokens(sub_seq_lengths, batch, seq, align, mask.device)
+            source, lengths = _sub_sequence_tokens(
+                sub_seq_lengths, batch, seq, get_packing_align_size_sequence(tp_size, cp_size), mask.device
+            )
         else:
             source = mask.reshape(-1).nonzero().squeeze(1)
             lengths = mask.sum(dim=1).tolist()
@@ -102,7 +101,12 @@ class TokenLayout:
             return cls(source=source, cu_lengths=cu_lengths, batch_shape=(batch, seq), ordinals=ordinals)
 
         padded = torch.as_tensor(lengths, dtype=torch.long)
-        padded = padded + (-padded % align)
+        padded = padded + (-padded % get_packing_align_size_sequence(tp_size, cp_size))
+        # TP and FP8 constrain only the aggregate token slab: pad it once, on the last segment.
+        if len(padded) > 0:
+            padded[-1] += -int(padded.sum()) % get_packing_align_size_total(
+                tp_size, cp_size, fp8_enabled=fp8_enabled, fp8_recipe=fp8_recipe
+            )
         cu_seqlens_padded = cu_seqlens_from_lengths(padded.tolist(), device=mask.device)
         return cls(
             source=source,
