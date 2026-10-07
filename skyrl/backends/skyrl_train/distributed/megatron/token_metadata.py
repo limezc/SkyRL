@@ -12,8 +12,8 @@ import torch
 from skyrl.backends.skyrl_train.distributed.megatron.packing_utils import (
     get_cp_chunk_token_align,
     get_packing_align_size_sequence,
-    get_packing_align_size_total,
     get_unpacked_seq_align_size,
+    packed_segment_layout,
 )
 from skyrl.backends.skyrl_train.utils.packed_ragged_tensor import RaggedRows
 from skyrl.backends.skyrl_train.utils.packed_tensor import cu_seqlens_from_lengths
@@ -65,8 +65,7 @@ class TokenLayout:
     ) -> "TokenLayout":
         """Lay out ``attention_mask``'s real tokens for one rank.
 
-        Packed, every segment is padded to the CP / SP alignment (``get_packing_align_size_sequence``) and
-        the last one also to the aggregate TP / FP8 alignment (``get_packing_align_size_total``).
+        Packed, segments are padded as ``packed_segment_layout`` derives.
         ``sub_seq_lengths`` (packed only) names the sub-sequences of each row, at the collator's
         aligned row offsets; otherwise a row's attended tokens are its one segment. ``seq_align``
         (unpacked only) additionally rounds the width up to a multiple of it, combined with the TP / FP8
@@ -100,14 +99,10 @@ class TokenLayout:
             ordinals = torch.where(columns < row_lengths, cu_lengths[:-1, None] + columns, NO_TOKEN)
             return cls(source=source, cu_lengths=cu_lengths, batch_shape=(batch, seq), ordinals=ordinals)
 
-        padded = torch.as_tensor(lengths, dtype=torch.long)
-        padded = padded + (-padded % get_packing_align_size_sequence(tp_size, cp_size))
-        # TP and FP8 constrain only the aggregate token slab: pad it once, on the last segment.
-        if len(padded) > 0:
-            padded[-1] += -int(padded.sum()) % get_packing_align_size_total(
-                tp_size, cp_size, fp8_enabled=fp8_enabled, fp8_recipe=fp8_recipe
-            )
-        cu_seqlens_padded = cu_seqlens_from_lengths(padded.tolist(), device=mask.device)
+        segments = packed_segment_layout(
+            lengths, tp_size=tp_size, cp_size=cp_size, fp8_enabled=fp8_enabled, fp8_recipe=fp8_recipe
+        )
+        cu_seqlens_padded = cu_seqlens_from_lengths(segments.padded_lengths, device=mask.device)
         return cls(
             source=source,
             cu_lengths=cu_lengths,

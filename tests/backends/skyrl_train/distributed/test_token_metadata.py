@@ -2,7 +2,10 @@ import numpy as np
 import pytest
 import torch
 
-from skyrl.backends.skyrl_train.distributed.megatron import token_metadata
+from skyrl.backends.skyrl_train.distributed.megatron import (
+    packing_utils,
+    token_metadata,
+)
 from skyrl.backends.skyrl_train.distributed.megatron.packing_utils import (
     get_packing_align_size_sequence,
     get_packing_align_size_total,
@@ -16,8 +19,11 @@ from skyrl.backends.skyrl_train.utils.routed_experts import RoutedExpertTrace
 
 def _align(monkeypatch, sequence: int = 1, total: int = 1, unpacked: int = 1) -> None:
     """Fix the packed per-segment and aggregate alignments and the unpacked row alignment."""
+    # Sub-sequence row offsets read the sequence alignment in token_metadata; segment padding reads both
+    # through packing_utils.packed_segment_layout.
     monkeypatch.setattr(token_metadata, "get_packing_align_size_sequence", lambda *args, **kwargs: sequence)
-    monkeypatch.setattr(token_metadata, "get_packing_align_size_total", lambda *args, **kwargs: total)
+    monkeypatch.setattr(packing_utils, "get_packing_align_size_sequence", lambda *args, **kwargs: sequence)
+    monkeypatch.setattr(packing_utils, "get_packing_align_size_total", lambda *args, **kwargs: total)
     monkeypatch.setattr(token_metadata, "get_unpacked_seq_align_size", lambda *args, **kwargs: unpacked)
 
 
