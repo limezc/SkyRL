@@ -21,9 +21,16 @@ from typing import Any, Dict, List, Optional
 import ray
 import yaml
 from loguru import logger
+
 from skycap.exposure import load_exposure
 from skycap.paths import BUILTIN_RULES, load_rule
-
+from skyrl.integration.harbor_skycap.harbor_generator import HarborSkycapGenerator
+from skyrl.integration.harbor_skycap.record_index import RecordLog, SkycapRecordIndex
+from skyrl.integration.harbor_skycap.servers import (
+    SkycapServers,
+    exposure_for,
+    start_servers,
+)
 from skyrl.train.utils import validate_cfg
 from skyrl.train.utils.utils import initialize_ray
 
@@ -33,9 +40,6 @@ from ...harbor.entrypoints.main_harbor import (
     HarborSkyRLConfig,
     _deep_merge,
 )
-from skyrl.integration.harbor_skycap.harbor_generator import HarborSkycapGenerator
-from skyrl.integration.harbor_skycap.record_index import RecordLog, SkycapRecordIndex
-from skyrl.integration.harbor_skycap.servers import SkycapServers, exposure_for, start_servers
 
 
 @dataclass
@@ -170,12 +174,17 @@ def start_skycap(cfg: Any, engine_url: str) -> SkycapServers:
         num_servers=cfg.skycap.num_servers,
         num_cpus_per_server=cfg.skycap.num_cpus_per_server,
         placement_strategy=cfg.skycap.placement_strategy,
-        record_dir=cfg.skycap.record_dir or os.path.join(cfg.trainer.export_path, "skycap"),
+        record_dir=_record_dir(cfg),
         ttl=cfg.skycap.ttl,
         exposure=_exposure(cfg),
         exposure_kwargs=dict(cfg.skycap.exposure.kwargs),
         sample_support_logprobs=cfg.trainer.algorithm.enable_score_centering,
     )
+
+
+def _record_dir(cfg: Any) -> str:
+    """Where the servers write their records: ``skycap.record_dir``, by default under the export path."""
+    return cfg.skycap.record_dir or os.path.join(cfg.trainer.export_path, "skycap")
 
 
 def _require_api_key(cfg: Any) -> bool:
@@ -216,6 +225,7 @@ class HarborSkycapExp(HarborExp):
             records=self.records,
             include_images=cfg.skycap.include_images,
             check_first_batch=cfg.skycap.check_first_batch,
+            record_dir=_record_dir(cfg),
         )
         return self.generator
 

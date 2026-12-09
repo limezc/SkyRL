@@ -25,8 +25,9 @@ import os
 import re
 import time
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -39,7 +40,7 @@ from harbor.trial.trial import Trial
 from loguru import logger
 from tqdm import tqdm
 
-from skycap import CapturePool, PathRuleError
+from skycap import CapturePool, PathRuleError, Sample
 from skycap.paths import load_rule
 from skyrl.backends.skyrl_train.inference_servers.base import ConversationType
 from skyrl.integration.harbor.trial_metrics import TrialAttempts, trial_metrics
@@ -51,6 +52,7 @@ from skyrl.train.generators.base import (
     GeneratorOutput,
     TrajectoryID,
 )
+from skyrl.train.generators.rollout_journal import GroupRecorder, JournaledTrajectory
 from skyrl.train.generators.utils import build_vllm_cache_salt
 from skyrl.train.utils.rate_limiter import create_rate_limiter
 
@@ -105,6 +107,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         records: Optional[RecordLog] = None,
         include_images: bool = False,
         check_first_batch: bool = True,
+        record_dir: Optional[str] = None,
     ) -> None:
         """
         Args:
@@ -118,6 +121,9 @@ class HarborSkycapGenerator(GeneratorInterface):
             include_images: the model takes images; each row carries its path's ``pixel_values`` and ``image_grid_thw``.
             check_first_batch: raise when not one trajectory of the first ``generate`` call has anything to train
                 (``skycap.check_first_batch``).
+            record_dir: the servers' record directory. With it (and without ``include_images``, which skycap
+                records do not reload), ``generate`` journals each trial as it finishes and a resumed run
+                reuses them (``ReusableRolloutGenerator``).
         """
         # Imported here too, so a bad import path fails at startup rather than at the first finish.
         load_rule(train_paths)
@@ -138,6 +144,8 @@ class HarborSkycapGenerator(GeneratorInterface):
         self.pool = CapturePool(self.capture_urls)
         self.inference_engine_client = inference_engine_client
         self.records = records
+        # Restored groups read samples back from skycap records (which do not reload vision features).
+        self.supports_rollout_reuse = record_dir is not None and not include_images
         served = generator_cfg.inference_engine.served_model_name
         if served is None or "/" in served:
             raise ValueError("generator.inference_engine.served_model_name must be set, without '/'")
@@ -172,7 +180,13 @@ class HarborSkycapGenerator(GeneratorInterface):
             return None
         return build_vllm_cache_salt(weight_version, self._served_model_name)
 
-    async def generate(self, input_batch: GeneratorInput, disable_tqdm: bool = False) -> GeneratorOutput:
+    async def generate(
+        self,
+        input_batch: GeneratorInput,
+        disable_tqdm: bool = False,
+        rollout_recorder: Optional[GroupRecorder] = None,
+        restored_trajectories: Sequence[JournaledTrajectory] = (),
+    ) -> GeneratorOutput:
         prompts = input_batch["prompts"]
         trajectory_ids = input_batch["trajectory_ids"]
         if trajectory_ids is None:
@@ -184,40 +198,64 @@ class HarborSkycapGenerator(GeneratorInterface):
         phase = getattr(metadata, "training_phase", "train")
         cache_salt = self._cache_salt()
 
-        outcomes: List[Optional[TrialOutcome]] = [None] * len(prompts)
-        attempts = [TrialAttempts() for _ in prompts]
-        progress = tqdm(
-            disable=disable_tqdm,
-            total=len(prompts),
-            desc="Generating Trajectories",
-            miniters=max(1, len(prompts) // 10),
-            mininterval=5,
-        )
+        restored_by_repetition = {t.repetition_id: t for t in restored_trajectories}
+        outcomes: List[Optional[TrialOutcome]] = [
+            (
+                TrialOutcome.from_journal(restored_by_repetition[trajectory_id.repetition_id].outcome)
+                if trajectory_id.repetition_id in restored_by_repetition
+                else None
+            )
+            for trajectory_id in trajectory_ids
+        ]
+        attempts: List[TrialAttempts] = []
+        if any(outcome is None for outcome in outcomes):
+            attempts = [TrialAttempts() for _ in prompts]
+            progress = tqdm(
+                disable=disable_tqdm,
+                total=len(prompts),
+                desc="Generating Trajectories",
+                miniters=max(1, len(prompts) // 10),
+                mininterval=5,
+            )
 
-        async def worker(index: int, prompt: ConversationType, trajectory_id: TrajectoryID) -> None:
-            outcomes[index] = await self._trial(prompt, trajectory_id, cache_salt, step, phase, attempts[index])
-            progress.update(1)
+            async def worker(index: int, prompt: ConversationType, trajectory_id: TrajectoryID) -> None:
+                outcome = await self._trial(prompt, trajectory_id, cache_salt, step, phase, attempts[index])
+                if rollout_recorder is not None:
+                    rollout_recorder.trajectory_finished(
+                        trajectory_id.repetition_id,
+                        outcome.to_journal(),
+                        capture_id=outcome.capture_id,
+                        record=outcome.record,
+                    )
+                outcomes[index] = outcome
+                progress.update(1)
 
-        try:
-            async with asyncio.TaskGroup() as group:
-                for index, (prompt, trajectory_id) in enumerate(zip(prompts, trajectory_ids)):
-                    group.create_task(worker(index, prompt, trajectory_id))
-        finally:
-            progress.close()
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for index, (prompt, trajectory_id) in enumerate(zip(prompts, trajectory_ids)):
+                        if outcomes[index] is None:
+                            group.create_task(worker(index, prompt, trajectory_id))
+            finally:
+                progress.close()
+
+        restored_records = _record_paths(restored_trajectories)
+        final_outcomes: List[TrialOutcome] = [outcome for outcome in outcomes if outcome is not None]
+        if restored_records:
+            final_outcomes = await asyncio.to_thread(_load_restored_samples, final_outcomes, restored_records)
 
         if self._check_first_batch and not self._first_batch_done:
             self._first_batch_done = True
-            if not any(outcome is not None and outcome.samples for outcome in outcomes):
+            if not any(outcome.samples for outcome in final_outcomes):
                 # Where Harbor writes the trials when the template names no directory.
                 trials_dir = self._template.get("trials_dir") or TrialConfig.model_fields["trials_dir"].default
                 raise RuntimeError(
-                    f"No trajectory in the first batch ({len(outcomes)}) has anything to train; each trial's "
+                    f"No trajectory in the first batch ({len(final_outcomes)}) has anything to train; each trial's "
                     f"exception.txt and agent logs are under {trials_dir}. "
                     "skycap.check_first_batch=false skips this check."
                 )
 
         output = compose(
-            outcomes,
+            final_outcomes,
             overlong_filtering=self.generator_cfg.apply_overlong_filtering,
             timeout_mask_instance_fraction=self.generator_cfg.timeout_mask_instance_fraction,
             top_k=self.generator_cfg.sampling_params.top_k,
@@ -225,7 +263,8 @@ class HarborSkycapGenerator(GeneratorInterface):
             routed_experts=self._routed_experts,
             include_images=self.include_images,
         )
-        output["rollout_metrics"].update(trial_metrics(attempts))
+        if attempts:
+            output["rollout_metrics"].update(trial_metrics(attempts))
         return output
 
     async def _trial(
@@ -348,6 +387,8 @@ class HarborSkycapGenerator(GeneratorInterface):
             reward=reward,
             stop_reason=stop_reason,
             unbridged_calls=finished.unbridged_calls,
+            capture_id=trajectory.id,
+            record=finished.record.path if finished.record is not None else None,
         )
 
     def _agent_url(self, trajectory: Any) -> str:
@@ -396,6 +437,31 @@ class HarborSkycapGenerator(GeneratorInterface):
                 raise TypeError("harbor_trial_config.agent.kwargs.llm_kwargs.extra_body must be a mapping")
             extra_body["cache_salt"] = cache_salt
         return config
+
+
+def _record_paths(trajectories: Sequence[JournaledTrajectory]) -> Dict[str, str]:
+    """The record document of each trajectory that captured something, by capture id."""
+    return {t.capture_id: t.record for t in trajectories if t.capture_id is not None and t.record is not None}
+
+
+def _record_samples(document_path: str) -> List[Sample]:
+    """The samples a finished trajectory's record keeps (``skycap.record.load_samples``), by document path."""
+    from skycap import record
+
+    path = Path(document_path)
+    return record.load_samples(path.parent, path.name.removesuffix(".json.zst"))
+
+
+def _load_restored_samples(outcomes: Sequence[TrialOutcome], record_paths: Dict[str, str]) -> List[TrialOutcome]:
+    """Hydrate restored outcomes' samples from their skycap records."""
+    return [
+        (
+            replace(outcome, samples=_record_samples(record_paths[outcome.capture_id]))
+            if outcome.capture_id in record_paths
+            else outcome
+        )
+        for outcome in outcomes
+    ]
 
 
 def runs_in_sandbox(agent: Dict[str, Any]) -> bool:

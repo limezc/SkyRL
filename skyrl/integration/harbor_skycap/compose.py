@@ -76,6 +76,36 @@ class TrialOutcome:
     unbridged_calls: int = 0
     # R3: the trial finished, but a trained path lacked routed experts.
     missing_routes: bool = False
+    # The skycap trajectory whose record holds its samples, and that record's document path.
+    capture_id: Optional[str] = None
+    record: Optional[str] = None
+
+    def to_journal(self) -> Dict[str, Any]:
+        """JSON-ready form without samples (their skycap record keeps them)."""
+        return {
+            "instance_id": str(self.trajectory_id.instance_id),
+            "repetition_id": self.trajectory_id.repetition_id,
+            "reward": self.reward,
+            "stop_reason": self.stop_reason,
+            "e2e_time": self.e2e_time,
+            "unbridged_calls": self.unbridged_calls,
+            "missing_routes": self.missing_routes,
+            "capture_id": self.capture_id,
+            "record": self.record,
+        }
+
+    @classmethod
+    def from_journal(cls, data: Dict[str, Any]) -> "TrialOutcome":
+        return cls(
+            trajectory_id=TrajectoryID(instance_id=data["instance_id"], repetition_id=data["repetition_id"]),
+            reward=data["reward"],
+            stop_reason=data["stop_reason"],
+            e2e_time=data["e2e_time"],
+            unbridged_calls=data["unbridged_calls"],
+            missing_routes=data["missing_routes"],
+            capture_id=data["capture_id"],
+            record=data["record"],
+        )
 
 
 @dataclass
