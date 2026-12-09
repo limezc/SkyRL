@@ -27,7 +27,7 @@ from skycap.dialects.base import CallRequest, Dialect, DialectType, Turn, error_
 from skycap.graph import CallInfo
 from skycap.tokens import turn
 from skycap.tokens.developer import fold_developer
-from skycap.tokens.engine import EngineError, VLLMEngine
+from skycap.tokens.engine import EngineError, EngineOutput, VLLMEngine
 from skycap.tokens.renderer import TokenRenderer
 from skycap.trajectory import Failure, Trajectory
 
@@ -381,6 +381,7 @@ class TokensBackend:
         recorded = False
         if trajectory.is_open:
             try:
+                label_routes(trajectory, output)
                 turn.commit(
                     graph,
                     planned,
@@ -440,6 +441,23 @@ class TokensBackend:
     def _fail(trajectory: Trajectory, status: int | None, error: str) -> None:
         if trajectory.is_open:
             trajectory.failures.append(Failure(t=time.time(), status=status, error=error))
+
+
+def label_routes(trajectory: Trajectory, output: EngineOutput) -> None:
+    """Keep the layers the engine labelled a call's route columns with on its trajectory, so its record names
+    them. Raises ``TokenError`` when they don't fit the routes or differ from an earlier call's."""
+    if output.routed_experts is None or output.routed_layers is None:
+        return
+    layers = [int(layer) for layer in output.routed_layers]
+    columns = output.routed_experts.shape[1] if output.routed_experts.ndim == 3 else None
+    if columns is not None and len(layers) != columns:
+        raise turn.TokenError(f"{len(layers)} routed layers label {columns} route columns")
+    if trajectory.routed_layers is None:
+        trajectory.routed_layers = layers
+    elif trajectory.routed_layers != layers:
+        raise turn.TokenError(
+            f"routed layers changed within the trajectory, from {trajectory.routed_layers} to {layers}"
+        )
 
 
 def finish_reason(engine_reason: str, message: dict[str, Any]) -> str:

@@ -7,7 +7,8 @@ and trains once.
 
 In token mode a row also carries the concatenated tokens of its path, aligned
 arrays for training: a loss mask over the sampled tokens of its targets, the
-rollout logprobs, the routed experts (when every node on the path has them) and
+rollout logprobs, the routed experts (when every node on the path has them,
+with the model layer of each column when the engine labelled them) and
 the sampling mask (when every target has one), with its sampler logprobs (when
 every target captured them). Its multimodal items (images) come with it, in
 order, each with its placeholder offset in ``input_ids`` and the processor's
@@ -40,6 +41,8 @@ class Sample:
     logprobs: list[float] | None = None
     #: ``[len(input_ids), layers, k]``.
     routed_experts: np.ndarray | None = None
+    #: The model layer each ``routed_experts`` column stands for, when the capture labelled them.
+    routed_layers: list[int] | None = None
     #: Per position, the ids the sampler could have drawn; empty where ``loss_mask`` is 0.
     sampling_mask: list[list[int]] | None = None
     #: Row for row with ``sampling_mask``, the sampler's logprob of each id.
@@ -58,6 +61,7 @@ class Sample:
         if self.input_ids is not None:
             out.update(input_ids=self.input_ids, loss_mask=self.loss_mask, logprobs=self.logprobs)
             out["routed_experts"] = pack(self.routed_experts) if self.routed_experts is not None else None
+            out["routed_layers"] = self.routed_layers
             out["sampling_mask"] = (
                 _csr(self.sampling_mask, self.sampling_mask_logprobs) if self.sampling_mask is not None else None
             )
@@ -80,19 +84,25 @@ class Sample:
             loss_mask=data.get("loss_mask"),
             logprobs=data.get("logprobs"),
             routed_experts=unpack(routed) if routed is not None else None,
+            routed_layers=data.get("routed_layers"),
             sampling_mask=[mask["ids"][a:b] for a, b in spans] if mask is not None else None,
             sampling_mask_logprobs=([mask_logprobs[a:b] for a, b in spans] if mask_logprobs is not None else None),
             media=[_media_from_json(item) for item in data.get("media") or ()],
         )
 
 
-def build_samples(graph: MessageGraph, rule: PathRule = all_paths) -> list[Sample]:
+def build_samples(
+    graph: MessageGraph, rule: PathRule = all_paths, *, routed_layers: list[int] | None = None
+) -> list[Sample]:
     """A sample per row ``rule`` picks from the graph."""
-    return samples_for(graph, rule(graph))
+    return samples_for(graph, rule(graph), routed_layers=routed_layers)
 
 
-def samples_for(graph: MessageGraph, rows: Iterable[Row]) -> list[Sample]:
-    """A sample per row, once ``check_rows`` has accepted them."""
+def samples_for(graph: MessageGraph, rows: Iterable[Row], *, routed_layers: list[int] | None = None) -> list[Sample]:
+    """A sample per row, once ``check_rows`` has accepted them.
+
+    ``routed_layers`` (``Trajectory.routed_layers``) labels the route columns of each sample that has routes.
+    """
     samples: list[Sample] = []
     for path, targets in check_rows(graph, rows):
         nodes = [graph.nodes[node] for node in path]
@@ -101,6 +111,8 @@ def samples_for(graph: MessageGraph, rows: Iterable[Row]) -> list[Sample]:
         )
         if all(node.tokens is not None for node in nodes):
             _fill_tokens(sample, nodes, set(targets))
+            if sample.routed_experts is not None and routed_layers is not None:
+                sample.routed_layers = list(routed_layers)
         samples.append(sample)
     return samples
 

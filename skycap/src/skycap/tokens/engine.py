@@ -30,6 +30,8 @@ class EngineOutput:
     #: Rows cover sequence positions ``[routed_start, routed_start + len)``.
     routed_experts: np.ndarray | None = None
     routed_start: int = 0
+    #: The model layer each ``routed_experts`` column (axis 1) stands for, when the wire labels them.
+    routed_layers: list[int] | None = None
     #: One support set per completion token.
     sampling_mask: list[list[int]] | None = None
     #: The sampler's logprob of each id in ``sampling_mask``, row for row, when the wire returns them.

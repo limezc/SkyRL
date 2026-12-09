@@ -275,6 +275,54 @@ async def test_a_turn_fetches_only_the_routes_it_lacks_and_they_still_align() ->
         np.testing.assert_array_equal(routed[:-1, 0, 0], np.arange(len(sample.input_ids) - 1) % 256)
 
 
+class _LabellingEngine(VLLMEngine):
+    """A wire that names the model layer of each route column, as SkyRL's does."""
+
+    def __init__(self, layers: list[int]) -> None:
+        self.layers = layers
+
+    def _side_channels(self, choice: Any, output: Any) -> None:
+        super()._side_channels(choice, output)
+        output.routed_layers = list(self.layers)
+
+
+async def test_the_layers_labelling_the_routes_reach_the_samples_and_the_record(tmp_path: Path) -> None:
+    async with token_stack(engine=_LabellingEngine([1, 3]), record_dir=tmp_path) as stack:
+        created = await stack.create()
+        await converse(client(created["base_url"]), "hi", "more")
+        finished = await stack.finish(created["id"])
+
+    (sample,) = finished["samples"]
+    assert sample["routed_layers"] == [1, 3]
+    assert record.read_document(tmp_path, created["id"])["routed_layers"] == [1, 3]
+    (read,) = record.load_samples(tmp_path, created["id"])
+    assert read.routed_layers == [1, 3] and read.routed_experts.shape[1] == 2
+
+
+async def test_without_labels_the_samples_routes_are_unlabelled() -> None:
+    async with token_stack() as stack:
+        created = await stack.create()
+        await converse(client(created["base_url"]), "hi")
+        (sample,) = (await stack.finish(created["id"]))["samples"]
+
+    assert sample["routed_experts"] is not None and sample["routed_layers"] is None
+
+
+@pytest.mark.parametrize(("first", "second"), [([1, 3], [1, 5]), ([1], [1])], ids=["changed", "too few"])
+async def test_route_labels_that_change_or_dont_fit_fail_the_trajectory(first: list[int], second: list[int]) -> None:
+    engine = _LabellingEngine(first)
+    async with token_stack(engine=engine) as stack:
+        created = await stack.create()
+        llm = client(created["base_url"])
+        raw = await llm.chat.completions.with_raw_response.create(model="policy", messages=[user("q")])
+        engine.layers = second
+        if raw.headers[STATUS_HEADER] == "ok":
+            raw = await llm.chat.completions.with_raw_response.create(model="policy", messages=[user("r")])
+
+        assert raw.headers[STATUS_HEADER] == "failed"
+        assert "routed layers" in stack.server.trajectories[created["id"]].failures[-1].error
+
+
 async def test_the_sampling_mask_covers_each_trained_token() -> None:
     async with token_stack(sampling_mask=True) as stack:
         created = await stack.create()

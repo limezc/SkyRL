@@ -254,6 +254,7 @@ for sample in result.samples:
     sample.input_ids, sample.loss_mask, sample.logprobs
     sample.routed_experts, sample.sampling_mask, sample.media
     sample.sampling_mask_logprobs  # when the engine returns the sampler's logprob of each support id
+    sample.routed_layers  # the model layer of each routed_experts column, when the engine labels them
 ```
 
 Creates go round-robin over the servers, and each trajectory's URL names its

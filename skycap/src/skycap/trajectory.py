@@ -56,6 +56,9 @@ class Trajectory:
     #: What ``finish`` trained: ``{"paths": <rule name>, "rows": [{"leaf", "targets"}]}``, a row per sample,
     #: with the node its path ends at and the model nodes it trains. None until finished.
     samples: dict[str, Any] | None = None
+    #: The model layer each routed-experts column stands for, as the engine labelled them; one list for every
+    #: call of the trajectory. None when the engine labels none.
+    routed_layers: list[int] | None = None
     #: The key a harness calls this trajectory's routes with, when the server requires one. Minted by
     #: ``create`` and kept in memory only: it is never written, so one read back from a record has none.
     api_key: str | None = field(default=None, repr=False)
@@ -102,6 +105,7 @@ class Trajectory:
             "failures": [dataclasses.asdict(f) for f in self.failures],
             "retries": {"replayed": self.replay.replayed, "coalesced": self.replay.coalesced},
             "samples": self.samples,
+            "routed_layers": self.routed_layers,
             "nodes": [
                 {
                     "id": n.id,

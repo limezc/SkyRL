@@ -266,8 +266,8 @@ class CaptureServer:
         if trajectory.samples is not None:
             # A repeat: the rows the first finish recorded, rather than the rule run again.
             rows = [Row(graph.path_to(row["leaf"]), row["targets"]) for row in trajectory.samples["rows"]]
-            return samples_for(graph, rows)
-        samples = build_samples(graph, self.path_rules[paths])
+            return samples_for(graph, rows, routed_layers=trajectory.routed_layers)
+        samples = build_samples(graph, self.path_rules[paths], routed_layers=trajectory.routed_layers)
         trajectory.samples = {
             "paths": paths,
             "rows": [{"leaf": sample.leaf, "targets": sample.targets} for sample in samples],

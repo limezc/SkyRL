@@ -99,6 +99,28 @@ def test_a_token_trajectory_round_trips(tmp_path: Path) -> None:
         np.testing.assert_array_equal(after.tokens.routed_experts, before.tokens.routed_experts)
 
 
+def test_a_record_keeps_the_layers_its_routes_stand_for(tmp_path: Path) -> None:
+    trajectory = _token_trajectory()
+    trajectory.routed_layers = [1, 3]
+    samples = build_samples(trajectory.graph, routed_layers=trajectory.routed_layers)
+    trajectory.samples = {"paths": "all", "rows": [{"leaf": s.leaf, "targets": s.targets} for s in samples]}
+    record.write(tmp_path, trajectory)
+
+    assert record.read_document(tmp_path, trajectory.id)["routed_layers"] == [1, 3]
+    assert record.load(tmp_path, trajectory.id).routed_layers == [1, 3]
+    assert [s.routed_layers for s in record.load_samples(tmp_path, trajectory.id)] == [[1, 3]]
+
+    # A record written before skycap kept them reads as unlabelled.
+    document = record.read_document(tmp_path, trajectory.id)
+    del document["routed_layers"]
+    record.document_path(tmp_path, trajectory.id).write_bytes(
+        zstandard.ZstdCompressor().compress(orjson.dumps(document))
+    )
+    assert record.load(tmp_path, trajectory.id).routed_layers is None
+    (read,) = record.load_samples(tmp_path, trajectory.id)
+    assert read.routed_experts is not None and read.routed_layers is None
+
+
 def test_the_files_are_split_by_who_reads_them(tmp_path: Path) -> None:
     record.write(tmp_path, _token_trajectory())
 
