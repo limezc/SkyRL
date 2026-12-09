@@ -27,8 +27,10 @@ import inspect
 import os
 import sys
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, List, Optional, Set, Tuple
+from typing import Any, Deque, Dict, Iterable, List, Optional, Set, Tuple
 
 import torch
 from loguru import logger
@@ -44,7 +46,16 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     LOSSES_WITH_OLD_LOGPROBS,
     PolicyLossType,
 )
-from skyrl.train.generators.base import GeneratorOutput
+from skyrl.train.generators.base import GeneratorInput, GeneratorOutput
+from skyrl.train.generators.rollout_journal import (
+    JOURNAL_DIR_NAME,
+    JournaledGroup,
+    RolloutJournal,
+    plan_restore,
+    replay_journal,
+    reuses_rollouts,
+    row_hash,
+)
 from skyrl.train.generators.utils import (
     concatenate_generator_outputs,
     get_metrics_from_generator_output,
@@ -93,6 +104,27 @@ class GeneratedOutputGroup:
     global_step_when_scheduled: int
     group_completion_time_s: Optional[float] = None
     prompts: Optional[List[Any]] = None
+
+
+@dataclass
+class _RestoredGroup:
+    """A group journaled before the resume, queued for a generation worker (``_restore_rollouts``)."""
+
+    group: JournaledGroup
+    # The prompt row from the resumed run's train dataset (verified against group.row_hash).
+    row: Dict[str, Any]
+    # Its original scheduled step, capped at the resumed step: the policies past the checkpoint are gone.
+    scheduled_step: int
+
+
+# Per-step count of restored groups that failed to be reloaded or relaunched (then regenerated).
+RESTORE_FAILED_METRIC = "async/resume_restore_failed"
+
+
+def _existing_paths(paths: List[str]) -> Set[str]:
+    """The ``paths`` that exist, checked concurrently (they are on a shared filesystem)."""
+    with ThreadPoolExecutor(max_workers=64, thread_name_prefix="skyrl-record-check") as pool:
+        return {path for path, exists in zip(paths, pool.map(os.path.exists, paths)) if exists}
 
 
 @dataclass
@@ -266,6 +298,8 @@ class _AsyncDataloader:
         # resume; trained count is `len(consumed) - len(filtered)`.
         self._consumed_data_uids: Set[str] = set()
         self._filtered_data_uids: Set[str] = set()
+        # Uids of groups restored on resume, which generation workers take from their own queue.
+        self._reserved_data_uids: Set[str] = set()
         self._exhausted: bool = False  # currently not used.
 
     def load_state_from_checkpoint(
@@ -286,7 +320,12 @@ class _AsyncDataloader:
             self._iter = enumerate(self._train_dataloader)
             self._consumed_data_uids.clear()
             self._filtered_data_uids.clear()
+            self._reserved_data_uids.clear()
             self._exhausted = False
+
+    def reserve_uids(self, uids: Iterable[str]) -> None:
+        """Skip ``uids`` in this epoch's draws: their groups were restored, so they are not drawn again."""
+        self._reserved_data_uids.update(uids)
 
     async def get_next_non_consumed_data(self):
         """
@@ -303,7 +342,7 @@ class _AsyncDataloader:
                     if iter_idx >= self._effective_dataloader_length:
                         raise StopIteration
                     uid = rand_prompts[0]["uid"]
-                    if uid not in self._consumed_data_uids:
+                    if uid not in self._consumed_data_uids and uid not in self._reserved_data_uids:
                         return rand_prompts
             except StopIteration:
                 self._exhausted = True
@@ -339,6 +378,12 @@ class _AsyncDataloader:
 
 
 class FullyAsyncRayPPOTrainer(RayPPOTrainer):
+    # Set by ``train()`` when the generator journals its rollouts (``reuses_rollouts``).
+    _rollout_journal: Optional[RolloutJournal] = None
+    # The loaded checkpoint's ``rollouts`` pointer (``_fully_async_state``), if it has one.
+    _resumed_rollouts: Optional[Dict[str, str]] = None
+    # Groups restored on resume, which the generation workers take before drawing new prompts.
+    _rollouts_to_restore: Optional[Deque[_RestoredGroup]] = None
 
     def __init__(self, *args, **kwargs):
         # Extract cfg before base init so we can initialize async-specific knobs used by our overrides.
@@ -544,6 +589,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         self.global_step = 0
         self.epoch = 0
         resumed_start_epoch = None
+        self._rollout_journal = self._open_rollout_journal()
 
         # Load checkpoint state if resumption is enabled. Also load the data UIDs that are already trained on.
         if self.resume_mode != ResumeMode.NONE:
@@ -576,6 +622,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                     resumed_start_epoch = (
                         loaded_epoch if loaded_epoch is not None else self.global_step // self.num_steps_per_epoch
                     )
+                    self._restore_rollouts(loaded_consumed_data_uids_set, resumed_start_epoch)
 
         # Initialize weight sync state
         async with self._weight_sync_deadline(), Timer("init_weight_sync_state"):
@@ -835,6 +882,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                     generation_output_group_buffer.qsize() == 0
                 ), f"We expect all generation output to be consumed by the training worker at end of an epoch, got {generation_output_group_buffer.qsize()}."
                 await self.async_train_dataloader.reset_at_epoch_end()
+                self._rollouts_to_restore = None
                 await self._staleness_manager.validate_state_at_epoch_end(self.global_step)
 
                 self._fire("on_epoch_end")
@@ -848,6 +896,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             self._profiler_stop()
             if self._ray_gpu_monitor is not None:
                 self._ray_gpu_monitor.stop()
+            if self._rollout_journal is not None:
+                self._rollout_journal.close()
 
         pbar.close()
 
@@ -1052,6 +1102,9 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
 
         return status
 
+    def _count_metric(self, key: str) -> None:
+        self.all_metrics[key] = self.all_metrics.get(key, 0) + 1
+
     async def _run_generate_for_a_group_loop(
         self, generation_output_group_buffer: asyncio.Queue, failure: BackgroundFailure
     ):
@@ -1062,10 +1115,15 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         """
         try:
             while True:
-                # 0. Pull next batch from dataloader. If returns None, then dataloader is exhausted.
-                rand_prompts = await self.async_train_dataloader.get_next_non_consumed_data()
-                if rand_prompts is None:
-                    return
+                # 0. Take a group restored on resume, else pull the next batch from the dataloader. If it
+                # returns None, then the dataloader is exhausted.
+                restored = self._rollouts_to_restore.popleft() if self._rollouts_to_restore else None
+                if restored is not None:
+                    rand_prompts = [restored.row]
+                else:
+                    rand_prompts = await self.async_train_dataloader.get_next_non_consumed_data()
+                    if rand_prompts is None:
+                        return
 
                 # 1. Prepare generator input
                 assert len(rand_prompts) == 1
@@ -1090,15 +1148,17 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                 global_step_at_start = self.global_step  # for staleness control
 
                 group_start_time = time.monotonic()
+                generate_kwargs: Dict[str, Any] = {}
                 if "disable_tqdm" in inspect.signature(self.generator.generate).parameters:
                     # A workaround to disable tqdm for the SkyRLGymGenerator.generate method which will
                     # blast the console with each worker's progress bar.
-                    cur_generator_output: GeneratorOutput = await self.generator.generate(
-                        generator_input, disable_tqdm=True
-                    )
-                else:
-                    cur_generator_output: GeneratorOutput = await self.generator.generate(generator_input)
+                    generate_kwargs["disable_tqdm"] = True
+                cur_generator_output, restored_used = await self._generate_group(
+                    generator_input, rand_prompts[0], restored, generate_kwargs
+                )
                 group_completion_time_s = time.monotonic() - group_start_time
+                if restored_used is not None:
+                    global_step_at_start = restored_used.scheduled_step
 
                 # 4. Enqueue the completed group and mark accepted to free capacity slot.
                 try:
@@ -1107,7 +1167,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                             generator_output=cur_generator_output,
                             uid=uids[0],
                             global_step_when_scheduled=global_step_at_start,
-                            group_completion_time_s=group_completion_time_s,
+                            # A restored group's trajectories mostly finished before the resume.
+                            group_completion_time_s=group_completion_time_s if restored_used is None else None,
                             prompts=generator_input["prompts"],
                         )
                     )
@@ -1129,6 +1190,141 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             logger.error(f"Generator worker errored out with exception: {e!r}")
             failure.record(e, "generation worker")
             raise
+
+    async def _generate_group(
+        self,
+        generator_input: GeneratorInput,
+        row: Dict[str, Any],
+        restored: Optional[_RestoredGroup],
+        generate_kwargs: Dict[str, Any],
+    ) -> Tuple[GeneratorOutput, Optional[_RestoredGroup]]:
+        """Generate one group, journaling it when the generator reuses rollouts (``_rollout_journal``).
+
+        A restored group passes its finished trajectories to ``generate`` so complete groups reload from
+        records and partial groups relaunch only their missing trajectories. A restored group that fails is
+        regenerated whole. Returns the group and the restored group it came from, if any.
+        """
+        journal = self._rollout_journal
+        if journal is None:
+            return await self.generator.generate(generator_input, **generate_kwargs), None
+        if restored is not None:
+            recorder = journal.resume_group(restored.group, scheduled_step=self.global_step)
+            trajectories = list(restored.group.trajectories.values())
+            try:
+                output = await self.generator.generate(
+                    generator_input,
+                    rollout_recorder=recorder,
+                    restored_trajectories=trajectories,
+                    **generate_kwargs,
+                )
+                return output, restored
+            except Exception as error:
+                logger.warning(f"Restoring group {restored.group.uid} failed; regenerating it: {error!r}")
+                self._count_metric(RESTORE_FAILED_METRIC)
+        recorder = journal.recorder(
+            row["uid"],
+            epoch=self.epoch,
+            scheduled_step=self.global_step,
+            num_trajectories=self.cfg.generator.n_samples_per_prompt,
+            row_hash_value=row_hash(row),
+        )
+        output = await self.generator.generate(generator_input, rollout_recorder=recorder, **generate_kwargs)
+        return output, None
+
+    def _resumed_rollout_max_staleness_steps(self) -> int:
+        """The staleness limit for reusing journaled trajectories (``max_staleness_steps`` unless set apart)."""
+        limit = self.cfg.trainer.fully_async.resumed_rollout_max_staleness_steps
+        return self.max_staleness_steps if limit is None else limit
+
+    def _train_rows_by_uid(self, needed_uids: Optional[Set[str]] = None) -> Dict[str, Any]:
+        """Rows of the train dataset by uid, as the dataloader yields them (``collate_fn`` of one item)."""
+        dataset = self.train_dataloader.dataset
+        rows: Dict[str, Any] = {}
+        for index in range(len(dataset)):
+            for row in dataset.collate_fn([dataset[index]]):
+                uid = row["uid"]
+                if needed_uids is None or uid in needed_uids:
+                    rows[uid] = row
+        return rows
+
+    def _open_rollout_journal(self) -> Optional[RolloutJournal]:
+        """This run's rollout journal, under ``trainer.export_path``; None unless journaling is enabled and
+        the generator reuses rollouts (``reuses_rollouts``)."""
+        fully_async = self.cfg.trainer.fully_async
+        if not (fully_async.journal_rollouts and reuses_rollouts(self.generator)):
+            return None
+        export_path = self.cfg.trainer.export_path
+        if io.is_cloud_path(export_path):
+            logger.warning(
+                f"trainer.export_path={export_path} is not a filesystem path, so no rollout journal is written: "
+                "a resume regenerates the rollouts it loses."
+            )
+            return None
+        try:
+            journal = RolloutJournal(os.path.join(export_path, JOURNAL_DIR_NAME), current_step=lambda: self.global_step)
+        except OSError as error:
+            logger.error(
+                f"Cannot open a rollout journal under {export_path}; a resume regenerates its rollouts: {error}"
+            )
+            return None
+        logger.info(f"Journaling finished rollouts to {journal.path}")
+        return journal
+
+    def _restore_rollouts(self, consumed_uids: Set[str], epoch: int) -> None:
+        """Queue the rollouts the loaded checkpoint's journal holds and it did not consume, for the workers.
+
+        Complete groups (including ones trained in the steps after the checkpoint, which were lost) are
+        reloaded from their records and partial groups relaunch only their unfinished trajectories, both
+        with their original scheduled step; their uids are reserved in the dataloader. Trajectories outside
+        ``resumed_rollout_max_staleness_steps`` (or ``max_staleness_steps``) of the resumed step in either
+        direction are relaunched, and groups with no fresh trajectory or missing/changed dataset rows are
+        regenerated. A no-op without a ``rollouts`` pointer or with ``trainer.discard_existing_rollouts_on_resume``.
+        """
+        pointer = self._resumed_rollouts
+        if pointer is None:
+            return
+        if self.cfg.trainer.discard_existing_rollouts_on_resume:
+            logger.info(
+                "trainer.discard_existing_rollouts_on_resume: regenerating the checkpoint's unconsumed rollouts"
+            )
+            return
+        if self._rollout_journal is None:
+            logger.warning(
+                f"Not reusing the rollouts journaled in {pointer['journal_dir']}: this run's generator does not "
+                "journal its rollouts, or trainer.fully_async.journal_rollouts is off."
+            )
+            return
+        if not os.path.isdir(pointer["journal_dir"]):
+            logger.warning(f"Not reusing finished rollouts: the journal {pointer['journal_dir']} does not exist.")
+            return
+        with Timer("restore_rollouts_plan", self.all_timings):
+            groups = replay_journal(pointer["journal_dir"], epoch=epoch, skip_uids=consumed_uids)
+            if not groups:
+                logger.info(f"No unconsumed rollouts to reuse in {pointer['journal_dir']} for epoch {epoch}")
+                return
+            records = [t.record for g in groups.values() for t in g.trajectories.values() if t.record is not None]
+            resumed_step = self.global_step + 1
+            current_rows = self._train_rows_by_uid(set(groups))
+            plan = plan_restore(
+                groups,
+                consumed_uids=consumed_uids,
+                resumed_step=resumed_step,
+                max_staleness_steps=self._resumed_rollout_max_staleness_steps(),
+                num_trajectories=self.cfg.generator.n_samples_per_prompt,
+                record_exists=_existing_paths(records).__contains__,
+                current_rows=current_rows,
+            )
+        self.async_train_dataloader.reserve_uids(plan.restored_uids)
+        self._rollouts_to_restore = deque(
+            _RestoredGroup(group, current_rows[group.uid], min(group.scheduled_step, resumed_step))
+            for group in plan.complete + plan.partial
+        )
+        summary = plan.summary()
+        logger.info(
+            f"Reusing finished rollouts from {pointer['journal_dir']}: "
+            + ", ".join(f"{key}={value}" for key, value in summary.items())
+        )
+        self.all_metrics.update({f"async/resume_{key}": value for key, value in summary.items()})
 
     @staticmethod
     def _reprefix_metrics(metrics: dict, suffix: str) -> dict:
@@ -1335,25 +1531,31 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         Otherwise, when resuming, there is no way to know which data has been trained on.
         Returns the checkpoint folder path (forwarded from the base implementation).
         """
-        consumed_uids_list = (
-            self.async_train_dataloader.get_consumed_uids_list()
-        )  # read first to prevent race condition
-        filtered_uids_list = self.async_train_dataloader.get_filtered_uids_list()
+        fully_async_state = self._fully_async_state()  # read first to prevent race condition
         # The base method saves the model, dataloader, and trainer_state.
         global_step_folder = super().save_checkpoints()
-        # Also save the consumed UIDs (do-not-redraw this epoch), the filtered subset (so dropped
-        # prompts are skipped, not regenerated, on resume), and the epoch (not derivable from
-        # global_step under sample_full_batch, where an epoch can end early).
         fully_async_state_path = os.path.join(global_step_folder, "fully_async_state.pt")
-        fully_async_state = {
-            "consumed_uids": consumed_uids_list,
-            "filtered_uids": filtered_uids_list,
-            "epoch": self.epoch,
-        }
         with io.open_file(fully_async_state_path, "wb") as f:
             torch.save(fully_async_state, f)
         logger.info(f"Saved fully-async state to {fully_async_state_path}")
         return global_step_folder
+
+    def _fully_async_state(self) -> Dict[str, Any]:
+        """The state a checkpoint saves in ``fully_async_state.pt``, read without changing anything.
+
+        The consumed UIDs (do-not-redraw this epoch), the filtered subset (so dropped prompts are skipped,
+        not regenerated, on resume), and the epoch (not derivable from global_step under sample_full_batch,
+        where an epoch can end early). When the generator journals its rollouts, also ``rollouts``: the
+        journal's absolute directory, so a resume under another run name finds it.
+        """
+        state: Dict[str, Any] = {
+            "consumed_uids": self.async_train_dataloader.get_consumed_uids_list(),
+            "filtered_uids": self.async_train_dataloader.get_filtered_uids_list(),
+            "epoch": self.epoch,
+        }
+        if self._rollout_journal is not None:
+            state["rollouts"] = {"journal_dir": self._rollout_journal.journal_dir}
+        return state
 
     def load_checkpoints(self) -> Tuple[int, str, Optional[Set[str]], Optional[Set[str]], Optional[int]]:
         """
@@ -1362,6 +1564,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         Returns the global step to resume from, the checkpoint path, the consumed data UIDs, the
         filtered (dropped, not trained on) data UIDs, and the epoch to resume in (None if the
         checkpoint predates epoch tracking, in which case the caller derives it from global_step).
+        Keeps the checkpoint's ``rollouts`` pointer, if it has one, in ``_resumed_rollouts``.
         """
         global_step, checkpoint_path = super().load_checkpoints()
         if global_step == 0:
@@ -1375,6 +1578,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             # Backward compatible with checkpoints saved before filtered UIDs / epoch were tracked.
             filtered_data_uids_set = set(fully_async_state.get("filtered_uids", []))
             epoch = fully_async_state.get("epoch", None)
+            self._resumed_rollouts = fully_async_state.get("rollouts")
         logger.info(
             f"Loaded fully-async state with {len(consumed_data_uids_set)} consumed UIDs "
             f"({len(filtered_data_uids_set)} filtered), epoch={epoch}"

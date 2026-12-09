@@ -267,6 +267,9 @@ def _trajectory_row_spans(is_last_step: Optional[List[bool]], num_rows: int) -> 
 
 
 class GeneratorInterface(ABC):
+    #: Opt-in for ``ReusableRolloutGenerator``: ``generate`` journals and restores trajectories.
+    supports_rollout_reuse: bool = False
+
     @abstractmethod
     async def generate(self, input_batch: GeneratorInput) -> GeneratorOutput:
         """Generate trajectories for the input batch.

@@ -1419,6 +1419,13 @@ class FullyAsyncConfig(BaseConfig):
     >= ``policy_mini_batch_size``, and the upper bound does not apply: each step trains on the first
     ``policy_mini_batch_size`` groups to finish, and the rest stay paused through training and resume
     under the next policy version."""
+    journal_rollouts: bool = True
+    """With a generator that reuses rollouts (a skycap generator), journal which group each finished
+    rollout belongs to, so a resume can reuse them (see ``trainer.discard_existing_rollouts_on_resume``).
+    ``False`` writes none."""
+    resumed_rollout_max_staleness_steps: Optional[int] = None
+    """On resume, reuse a journaled trajectory only if it was scheduled no more than this many steps before the resumed
+    step and finished no more than this many after it. ``None`` uses ``max_staleness_steps``."""
     sample_full_batch: bool = False
     """Requires ``zero_variance_filter=True``. Drop zero-variance groups and keep pulling until the
     mini-batch is full of non-zero-variance groups (async-native DAPO ``dynamic_sampling="filter"``).
@@ -1925,6 +1932,12 @@ class TrainerConfig(BaseConfig):
     See https://docs.skyrl.ai/docs/checkpointing-logging/checkpointing"""
     resume_path: Optional[str] = None
     """Checkpoint directory to resume from. Only used when ``resume_mode="from_path"``."""
+    discard_existing_rollouts_on_resume: bool = False
+    """Regenerate, rather than reuse, the rollouts a fully async run finished but had not trained on.
+    By default, a fully async run whose generator journals its rollouts (a skycap generator) resumes by
+    reloading completed groups from their skycap records and relaunching only the unfinished trajectories
+    of the others.
+    See https://docs.skyrl.ai/docs/tutorials/fully_async"""
     log_path: str = "/tmp/skyrl-logs"
     """Path for infrastructure log files.
     vLLM engine startup, model loading, and worker initialization logs are written to

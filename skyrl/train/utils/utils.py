@@ -615,6 +615,12 @@ def validate_cfg(cfg: SkyRLTrainConfig):
         if mfu_warning:
             logger.warning(mfu_warning)
 
+    resumed_staleness = cfg.trainer.fully_async.resumed_rollout_max_staleness_steps
+    if resumed_staleness is not None and resumed_staleness < 0:
+        raise ValueError(
+            f"trainer.fully_async.resumed_rollout_max_staleness_steps must be >= 0 or null, got {resumed_staleness}"
+        )
+
     # Validate generation config separately
     validate_generator_cfg(cfg)
 

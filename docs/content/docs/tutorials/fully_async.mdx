@@ -282,7 +282,7 @@ Possible ways for handling such rare groups that violate the `S` bound:
 
 #### Checkpointing semantics
 
-When saving a checkpoint, only trainer-consumed state is recorded. On resume, we set `accepted := consumed` (and do not restore those that were running or about-to-be-consumed in the buffer), which preserves the capacity invariant without reintroducing stale or partially generated work.
+When saving a checkpoint, only trainer-consumed state is recorded. On resume, we set `accepted := consumed` (and do not restore those that were running or about-to-be-consumed in the buffer), which preserves the capacity invariant without reintroducing stale or partially generated work. A skycap generator's finished rollouts are the exception: they are journaled and reused on resume (see "Reusing finished rollouts on resume" below), each taking a submission slot like a new group.
 
 With `sample_full_batch`, consumed state is split into **trained** and **filtered** (dropped) UIDs, both persisted to the checkpoint. The do-not-redraw set is their union, so dropped (and end-of-epoch discarded) prompts are skipped — not regenerated — on resume, while only trained UIDs count toward completed steps (`accepted == trained == (global_step - 1) * mini_batch_size`).
 
@@ -325,6 +325,40 @@ The main challenge of performing checkpointing and resuming in fully async train
 dataloader's state is not reliable (which is usually used to save checkpoint in sync training). While some data could be retrieved, upon checkpointing, we have no clue whether a data has already been trained or not.
 
 To address this, our `AsyncDataloader` records the data UIDs that have been consumed by the trainer. Upon resuming from a checkpoint, we load the consumed data UIDs and skip the data that has already been trained. Therefore, the state of the dataloader is not used at all.
+
+### 3. Reusing finished rollouts on resume
+
+A checkpoint records only which groups trained, so the groups still generating, buffered, or trained in the
+steps after the checkpoint are lost on a crash. With long agentic rollouts that is hours of generation. A skycap
+generator (for example `HarborSkycapGenerator`) already writes every finished trajectory to its skycap record
+directory, so the trainer journals which group each one belongs to and reuses them when it resumes:
+
+- **Journal.** `<trainer.export_path>/rollout_journal/part-<writer>.jsonl` gets one JSON line per finished
+  trajectory (its group metadata, dataset row hash, skycap record path, and plain-JSON outcome). Each process
+  appends to its own part, fsyncing as it goes, so a hard crash loses at most the last lines.
+  `trainer.fully_async.journal_rollouts=false` writes none. See `skyrl/train/generators/rollout_journal.py`.
+- **Pointer.** Every checkpoint's `fully_async_state.pt` stores `rollouts: {journal_dir}` as an absolute
+  path, so a resume under another run name or export path still finds it.
+- **Restore.** On resume, the journal's groups of the resumed epoch that the checkpoint did not consume are
+  reused with their original scheduled step: a complete group is reloaded from its records, and a partial
+  group relaunches only its unfinished trajectories. Their UIDs are not drawn again.
+  Each finished trajectory is reused only if every token of it is within `max_staleness_steps` (or
+  `trainer.fully_async.resumed_rollout_max_staleness_steps`, if set) of the resumed step
+  in policy steps: it was scheduled no more than that before it, and *finished* no more than that after it
+  (generated after the checkpoint, e.g. in steps a crash lost, by policies ahead of the resumed trainer). A stale
+  trajectory is relaunched like an unfinished one, so a complete group with a stale member restores as a partial
+  group, and a group with no fresh member is regenerated (`async/resume_dropped_stale_trajectories`,
+  `async/resume_dropped_stale_groups`). The check is made once, when the restore is planned: a partial group's
+  restored members can still train somewhat past the limit if its relaunched members take long. A group is also
+  not reused unless its uid is in the resumed run's train dataset with the same row hash it was journaled with,
+  so a resume into a different or updated environment set never trains on rollouts of environments or prompts
+  the run no longer has. The counts are logged as `async/resume_*` with the first step.
+
+Restored groups go through the same staleness admission as new ones. A restored group that fails to restore is
+regenerated (`async/resume_restore_failed`). The record directory must be readable after the resume (for example
+under a shared `export_path`), and nothing may prune it while a checkpoint refers to it.
+`trainer.discard_existing_rollouts_on_resume=true` regenerates everything instead, as does resuming from a
+checkpoint saved without the pointer.
 
 ## V. Colocated partial rollout
 
