@@ -121,6 +121,19 @@ def test_a_record_keeps_the_layers_its_routes_stand_for(tmp_path: Path) -> None:
     assert read.routed_experts is not None and read.routed_layers is None
 
 
+@pytest.mark.parametrize("kind", record.SIDECAR_KINDS)
+def test_load_samples_refuses_a_record_missing_a_listed_sidecar(tmp_path: Path, kind: str) -> None:
+    trajectory = _token_trajectory()
+    samples = build_samples(trajectory.graph)
+    trajectory.samples = {"paths": "all", "rows": [{"leaf": s.leaf, "targets": s.targets} for s in samples]}
+    record.write(tmp_path, trajectory)
+    record.sidecar_path(tmp_path, trajectory.id, kind).unlink()
+
+    record.load(tmp_path, trajectory.id)  # Viewing still reads it as absent.
+    with pytest.raises(ValueError, match=f"its {kind} sidecar is missing"):
+        record.load_samples(tmp_path, trajectory.id)
+
+
 def test_the_files_are_split_by_who_reads_them(tmp_path: Path) -> None:
     record.write(tmp_path, _token_trajectory())
 

@@ -257,12 +257,18 @@ def read_sidecar(record_dir: Path, document: dict[str, Any], kind: str) -> dict[
 
 def load(record_dir: Path, trajectory_id: str) -> Trajectory:
     """Rebuild a written trajectory, graph and arrays included."""
+    return _load(record_dir, trajectory_id, require_sidecars=False)
+
+
+def _load(record_dir: Path, trajectory_id: str, *, require_sidecars: bool) -> Trajectory:
     document = read_document(record_dir, trajectory_id)
     arrays: dict[str, dict[str, np.ndarray] | None] = {}
     for kind in SIDECAR_KINDS:
         try:
             arrays[kind] = read_sidecar(record_dir, document, kind)
         except FileNotFoundError:
+            if require_sidecars:
+                raise ValueError(f"record {trajectory_id}: its {kind} sidecar is missing") from None
             # A copy (e.g. a mirror with `exclude`) may lack a sidecar its manifest lists: read it as absent.
             logger.warning("record %s: its %s sidecar is missing; reading it as absent", trajectory_id, kind)
             arrays[kind] = None
@@ -306,10 +312,10 @@ def load_samples(record_dir: Path, trajectory_id: str) -> list[Sample]:
 
     They are the rows the finish's path rule picked, as a repeat finish answers them, their routes labelled with
     the record's ``routed_layers`` (none in a record written before it). Raises ``ValueError``
-    for a trajectory written without samples (never finished, or its rule raised) or with images, whose
-    processed arrays the record does not keep.
+    for a trajectory written without samples (never finished, or its rule raised), with a sidecar its document
+    lists missing (``load`` reads it as absent), or with images, whose processed arrays the record does not keep.
     """
-    trajectory = load(record_dir, trajectory_id)
+    trajectory = _load(record_dir, trajectory_id, require_sidecars=True)
     if trajectory.samples is None:
         raise ValueError(f"record {trajectory_id} has no recorded samples")
     graph = trajectory.graph
