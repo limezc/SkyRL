@@ -243,7 +243,9 @@ class HarborSkycapGenerator(GeneratorInterface):
         if restored_records:
             final_outcomes = await asyncio.to_thread(_load_restored_samples, final_outcomes, restored_records)
 
-        if self._check_first_batch and not self._first_batch_done:
+        # Deferred past a group that ran no trial: the run that journaled it checked it, and its masked trials
+        # (a timeout, say) are restored without samples.
+        if attempts and self._check_first_batch and not self._first_batch_done:
             self._first_batch_done = True
             if not any(outcome.samples for outcome in final_outcomes):
                 # Where Harbor writes the trials when the template names no directory.

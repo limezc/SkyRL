@@ -26,6 +26,7 @@ from skyrl.integration.harbor_skycap.harbor_generator import (
 )
 from skyrl.train.generators.base import TrajectoryID  # noqa: E402
 from skyrl.train.generators.rollout_journal import (  # noqa: E402
+    JournaledTrajectory,
     RolloutJournal,
     replay_journal,
     reuses_rollouts,
@@ -240,6 +241,32 @@ async def test_partial_group_relaunches_only_missing_trials_and_journals_them(
     for key in ("prompt_token_ids", "response_ids", "rewards", "loss_masks", "rollout_logprobs"):
         assert _bytes(partial[key][0]) == _bytes(original[key][0]), key
         assert _bytes(partial[key][2]) == _bytes(original[key][2]), key
+
+
+@pytest.mark.asyncio
+async def test_a_restored_group_of_timed_out_trials_passes_the_first_batch_check(make, trials) -> None:
+    # Timed-out trials are masked, so they are journaled without a record and restore without samples.
+    restored = [
+        JournaledTrajectory(
+            repetition_id=rep,
+            scheduled_step=3,
+            completed_step=3,
+            capture_id=None,
+            record=None,
+            outcome=TrialOutcome(
+                trajectory_id=TrajectoryID(instance_id="linear", repetition_id=rep), stop_reason="agent_timeout"
+            ).to_journal(),
+        )
+        for rep in range(REPETITIONS)
+    ]
+
+    output = await make().generate(
+        batch("linear", repetitions=REPETITIONS), disable_tqdm=True, restored_trajectories=restored
+    )
+
+    assert trials.configs == []
+    assert output["stop_reasons"] == ["error"] * REPETITIONS
+    assert output["loss_masks"] == [[0]] * REPETITIONS
 
 
 @pytest.mark.asyncio
