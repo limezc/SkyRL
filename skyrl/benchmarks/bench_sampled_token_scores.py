@@ -8,12 +8,20 @@ row. Arms, all on identical tensors:
                 reads of each row (max, exp-sum, rank), one program per row.
   torch       : plain PyTorch in fp32 (``logsumexp`` + ``gather`` + ``(x >= x_j).sum``). Several launches and
                 full-size temporaries. Shown for scale only.
+  fused default: ``sampled_token_scores`` with its default layout for the batch size and dtype.
   fused p=1   : ``sampled_token_scores`` with one program per row. One launch, one read.
   fused p=P   : ``sampled_token_scores`` with each row split over ``P`` programs plus a reduction launch.
 
-Each timed call includes its own output and workspace allocations. Times are CUDA-event times around one call, after
-warmup (which also covers Triton compilation). ``temp`` is the peak extra GPU memory during one call. ``err`` columns
-compare against an fp64 reference; ``rank!=`` counts rows whose rank differs from it.
+Two times per arm, both after warmup (which also covers Triton compilation):
+
+  gpu us   : GPU time of one call, the summed durations of its kernels and device memory operations as
+             ``torch.profiler`` records them. In the engine the sampler is queued behind the forward pass, so this is
+             the part that adds to the decode step. ``vs vllm`` is computed from this column.
+  event us : CUDA-event time around one Python call, median and p95. It includes the host side of each launch and
+             the output and workspace allocations. Below about 256 rows it is mostly that host cost.
+
+``temp`` is the peak extra GPU memory during one call. ``err`` columns compare against an fp64 reference; ``rank!=``
+counts rows whose rank differs from it.
 
 Usage (one GPU):
     uv run --isolated --extra fsdp python skyrl/benchmarks/bench_sampled_token_scores.py
@@ -43,6 +51,7 @@ PROGRAMS_PER_ROW = [1, 2, 4, 8, 16, 32]
 BLOCK_SIZES = [1024]
 WARMUP_REPS = 20
 BENCH_REPS = 200
+PROFILE_REPS = 50
 
 Scores = tuple[torch.Tensor, torch.Tensor]
 
@@ -108,6 +117,23 @@ def time_arm(fn: Callable[[], Scores], warmup: int, reps: int) -> dict:
     }
 
 
+def gpu_time_us(fn: Callable[[], Scores], reps: int) -> float:
+    """Mean GPU time of one call: every device-side activity ``torch.profiler`` records, summed over ``reps`` calls."""
+    from torch.autograd import DeviceType
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        for _ in range(reps):
+            fn()
+        torch.cuda.synchronize()
+    total_us = 0.0
+    for event in prof.events():
+        if event.device_type == DeviceType.CUDA:
+            total_us += event.time_range.elapsed_us()
+    return total_us / reps
+
+
 def accuracy(out: Scores, ref: Scores) -> dict:
     logprobs, ranks = out
     ref_logprobs, ref_ranks = ref
@@ -129,6 +155,7 @@ def bench_batch(batch: int, dtype: torch.dtype, vllm, args: argparse.Namespace) 
     if vllm is not None:
         arms.append(("vllm", 2, lambda: vllm(logits, token_ids)))
     arms.append(("torch", -1, lambda: _torch_fp32(logits, token_ids)))
+    arms.append(("fused default", 2, lambda: sampled_token_scores(logits, token_ids)))
     for block in args.block_sizes:
         for programs in args.programs_per_row:
             if programs > -(-args.vocab // block):
@@ -140,17 +167,18 @@ def bench_batch(batch: int, dtype: torch.dtype, vllm, args: argparse.Namespace) 
             arms.append((f"fused p={programs} blk={block}", 1 if programs == 1 else 2, call))
 
     print(f"\nB={batch}")
-    print(f"  {'arm':<24}{'median us':>11}{'p95 us':>10}{'vs vllm':>9}{'launches':>10}{'temp':>12}"
+    print(f"  {'arm':<24}{'gpu us':>9}{'vs vllm':>9}{'event us':>10}{'p95 us':>9}{'launches':>10}{'temp':>12}"
           f"{'max err':>10}{'p99 err':>10}{'rank!=':>8}")  # fmt: skip
     rows = []
     baseline_us = None
     for name, launches, call in arms:
         row = {"batch": batch, "arm": name, "launches": launches, **time_arm(call, args.warmup, args.reps)}
+        row["gpu_us"] = gpu_time_us(call, args.profile_reps)
         row.update(accuracy(call(), ref))
         if name == "vllm":
-            baseline_us = row["median_us"]
-        speedup = f"{baseline_us / row['median_us']:.2f}x" if baseline_us else "-"
-        print(f"  {name:<24}{row['median_us']:>11.1f}{row['p95_us']:>10.1f}{speedup:>9}"
+            baseline_us = row["gpu_us"]
+        speedup = f"{baseline_us / row['gpu_us']:.2f}x" if baseline_us and row["gpu_us"] else "-"
+        print(f"  {name:<24}{row['gpu_us']:>9.1f}{speedup:>9}{row['median_us']:>10.1f}{row['p95_us']:>9.1f}"
               f"{launches if launches > 0 else 'many':>10}{row['temp_bytes']:>12,}"
               f"{row['max_abs_err']:>10.1e}{row['p99_abs_err']:>10.1e}{row['rank_mismatches']:>8}")  # fmt: skip
         rows.append(row)
@@ -167,6 +195,7 @@ def main() -> None:
     parser.add_argument("--block-sizes", type=int, nargs="+", default=BLOCK_SIZES)
     parser.add_argument("--warmup", type=int, default=WARMUP_REPS)
     parser.add_argument("--reps", type=int, default=BENCH_REPS)
+    parser.add_argument("--profile-reps", type=int, default=PROFILE_REPS, help="calls per arm under torch.profiler")
     parser.add_argument("--json", type=str, default=None, help="write all rows to this file")
     args = parser.parse_args()
 

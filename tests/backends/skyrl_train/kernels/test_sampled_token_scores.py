@@ -177,12 +177,26 @@ def test_layouts_agree_at_a_deployed_vocabulary_size(sts):
 
 
 @interpreted_only
-def test_default_programs_per_row(sts):
-    assert sts.default_programs_per_row(1024, 149) == 1
-    assert sts.default_programs_per_row(4096, 149) == 1
-    assert sts.default_programs_per_row(64, 149) == 16
-    assert sts.default_programs_per_row(1, 149) == 149  # capped at one tile per program
+def test_default_layout(sts):
+    """The rule fitted to the H100 sweep: tile 4,096 (1,024 for fp32 up to 512 rows), 8 to 32 programs per row."""
+    assert sts.default_block_size(512, torch.bfloat16) == 4096
+    assert sts.default_block_size(1, torch.float16) == 4096
+    assert sts.default_block_size(512, torch.float32) == 1024
+    assert sts.default_block_size(513, torch.float32) == 4096
+    tiles = 38  # 151,936 logits in tiles of 4,096
+    assert [sts.default_programs_per_row(b, tiles) for b in (1, 64, 128, 256, 1024, 4096)] == [32, 32, 16, 8, 8, 8]
+    assert sts.default_programs_per_row(1, 5) == 5  # at most one program per tile
     assert sts.default_programs_per_row(1, 1) == 1
+
+
+@interpreted_only
+def test_default_layout_is_used_and_correct(sts):
+    """No layout arguments: 12,000 logits are 3 tiles of 4,096 for bf16 (3 programs) and 12 of 1,024 for fp32 (8)."""
+    g = torch.Generator().manual_seed(13)
+    logits = torch.randn(3, 12_000, generator=g) * 4
+    token_ids = torch.tensor([0, 6000, 11_999])
+    _check(sts, logits, token_ids, block_size=None, programs_per_row=None)
+    _check(sts, logits.bfloat16(), token_ids, block_size=None, programs_per_row=None)
 
 
 @interpreted_only

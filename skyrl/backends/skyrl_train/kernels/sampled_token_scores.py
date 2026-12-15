@@ -39,9 +39,14 @@ Differences from vLLM's kernels, all at the edges:
 - A row that is all ``-inf``, or that holds ``+inf`` or NaN, has no valid distribution. The logprob is NaN, as in
   vLLM. Callers that can produce such rows must handle them before sampling.
 
-Status: the kernels run under Triton's CPU interpreter in ``tests/backends/skyrl_train/kernels``. GPU correctness and
-timing are in ``tests/backends/skyrl_train/gpu/gpu_ci/test_sampled_token_scores.py`` and
-``skyrl/benchmarks/bench_sampled_token_scores.py``. Nothing in the inference path calls this module yet.
+Measured on one H100 at ``V = 151,936`` (``skyrl/benchmarks/bench_sampled_token_scores.py``, GPU kernel time, bf16):
+4.1 us against vLLM's 116.4 us at ``B = 1``, 59.3 against 261.6 us at ``B = 512``, 113.6 against 361.3 us at
+``B = 1024``. At ``B = 1024`` the scan moves about 2.7 TB/s, close to the memory bandwidth of the GPU. Splitting rows
+wins on GPU time at every batch size measured, by 7% at ``B = 1024``; it costs one more launch and the workspace
+allocation on the host. Other GPUs are not measured.
+
+Nothing in the inference path calls this module yet. Tests: ``tests/backends/skyrl_train/kernels`` (Triton's CPU
+interpreter) and ``tests/backends/skyrl_train/gpu/gpu_ci/test_sampled_token_scores.py``.
 """
 
 from __future__ import annotations
@@ -50,9 +55,14 @@ import torch
 import triton
 import triton.language as tl
 
-DEFAULT_BLOCK_SIZE = 1024
-# Untuned starting point for the automatic layout: aim for about this many programs per launch.
-_TARGET_PROGRAMS = 1024
+# Default layout, fitted to the H100 sweep in the module docstring (within 3% of the best measured layout at every
+# batch size from 1 to 1,024 for bf16). Other GPUs and vocabulary sizes are not measured.
+_WIDE_BLOCK_SIZE = 4096
+_FP32_SMALL_BATCH_BLOCK_SIZE = 1024
+_FP32_SMALL_BATCH_MAX = 512
+_TARGET_PROGRAMS = 2048
+_MIN_PROGRAMS_PER_ROW = 8
+_MAX_PROGRAMS_PER_ROW = 32
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
@@ -171,14 +181,22 @@ def _scores_reduce_kernel(
     tl.store(rank_ptr + row, tl.sum(r).to(tl.int64))
 
 
-def default_programs_per_row(batch_size: int, num_tiles: int) -> int:
-    """Programs per row that give about ``_TARGET_PROGRAMS`` programs in total. A power of two, at most ``num_tiles``.
+def default_block_size(batch_size: int, dtype: torch.dtype) -> int:
+    """Logits per tile: 4,096, except 1,024 for fp32 at ``batch_size <= 512``.
 
-    Not tuned on hardware yet. The benchmark sweeps ``programs_per_row`` to replace this rule with measured values.
+    A tile is one vector load, so a larger tile keeps more bytes in flight per program. fp32 rows are twice the
+    bytes of bf16 / fp16 rows, and at small and medium batch the narrower tile measured faster for them. The fp32
+    value above 512 rows rests on one measured batch size (1,024).
     """
-    if batch_size >= _TARGET_PROGRAMS:
-        return 1
+    if dtype == torch.float32 and batch_size <= _FP32_SMALL_BATCH_MAX:
+        return _FP32_SMALL_BATCH_BLOCK_SIZE
+    return _WIDE_BLOCK_SIZE
+
+
+def default_programs_per_row(batch_size: int, num_tiles: int) -> int:
+    """Programs per row: about 2,048 programs in total, between 8 and 32 per row, at most one per tile."""
     wanted = triton.next_power_of_2(triton.cdiv(_TARGET_PROGRAMS, batch_size))
+    wanted = max(_MIN_PROGRAMS_PER_ROW, min(wanted, _MAX_PROGRAMS_PER_ROW))
     return max(1, min(wanted, num_tiles))
 
 
@@ -187,7 +205,7 @@ def sampled_token_scores(
     token_ids: torch.Tensor,
     *,
     programs_per_row: int | None = None,
-    block_size: int = DEFAULT_BLOCK_SIZE,
+    block_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Logprob and rank of one sampled token per row of processed logits.
 
@@ -197,7 +215,7 @@ def sampled_token_scores(
         token_ids: ``[B]`` sampled token index per row, each in ``[0, V)``. Out-of-range indices are not checked.
         programs_per_row: ``1`` for one program per row, ``P > 1`` to split each row over ``P`` programs plus a
             reduction, ``None`` for ``default_programs_per_row``.
-        block_size: logits per tile, a power of two.
+        block_size: logits per tile, a power of two, ``None`` for ``default_block_size``.
 
     Returns:
         ``(logprobs, ranks)``: ``[B, 1]`` fp32 and ``[B]`` int64, the shapes and dtypes of the ``logprobs`` and
@@ -210,6 +228,8 @@ def sampled_token_scores(
     batch_size, vocab_size = logits.shape
     if token_ids.shape != (batch_size,):
         raise ValueError(f"token_ids must have shape ({batch_size},), got {tuple(token_ids.shape)}")
+    if block_size is None:
+        block_size = default_block_size(batch_size, logits.dtype)
     if block_size < 1 or block_size & (block_size - 1):
         raise ValueError(f"block_size must be a power of two, got {block_size}")
 

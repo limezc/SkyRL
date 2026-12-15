@@ -20,8 +20,8 @@ from skyrl.backends.skyrl_train.kernels.sampled_token_scores import (  # noqa: E
 
 VOCAB = 151_936  # Qwen3: 148 full tiles of 1,024 + 384
 INF = float("inf")
-# (block_size, programs_per_row); None = the default layout rule.
-LAYOUTS = [(1024, 1), (1024, 8), (1024, 149), (1024, None), (4096, 4), (256, 32)]
+# (block_size, programs_per_row); None = the default rule for that value.
+LAYOUTS = [(None, None), (1024, 1), (1024, 8), (1024, 149), (1024, None), (4096, 4), (256, 32)]
 
 
 def _logits(batch: int, vocab: int, dtype: torch.dtype, seed: int, keep: float = 1.0) -> torch.Tensor:
