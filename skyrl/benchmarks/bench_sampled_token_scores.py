@@ -20,6 +20,10 @@ Two times per arm, both after warmup (which also covers Triton compilation):
   event us : CUDA-event time around one Python call, median and p95. It includes the host side of each launch and
              the output and workspace allocations. Below about 256 rows it is mostly that host cost.
 
+The first ``torch.profiler`` session in a process leaves host-side hooks behind that make every later launch slower
+(measured: event times up 3% to 17%, most with ``p > 1``). So the script takes all event times first, for every
+batch size and arm, and only then runs the profiler passes on regenerated, identical inputs.
+
 ``temp`` is the peak extra GPU memory during one call. ``err`` columns compare against an fp64 reference; ``rank!=``
 counts rows whose rank differs from it.
 
@@ -146,12 +150,9 @@ def accuracy(out: Scores, ref: Scores) -> dict:
     }
 
 
-def bench_batch(batch: int, dtype: torch.dtype, vllm, args: argparse.Namespace) -> list[dict]:
-    """Time and check every arm at one batch size; print its table and return its rows."""
-    logits, token_ids = make_inputs(batch, args.vocab, dtype, args.keep, seed=batch)
-    ref = sampled_token_scores_reference(logits, token_ids)
-
-    arms: list[tuple[str, int, Callable[[], Scores]]] = []  # (name, launches, call)
+def build_arms(logits: torch.Tensor, token_ids: torch.Tensor, vllm, args: argparse.Namespace):
+    """``(name, launches, call)`` per arm, in table order. Both phases build the same list from the same inputs."""
+    arms: list[tuple[str, int, Callable[[], Scores]]] = []
     if vllm is not None:
         arms.append(("vllm", 2, lambda: vllm(logits, token_ids)))
     arms.append(("torch", -1, lambda: _torch_fp32(logits, token_ids)))
@@ -165,24 +166,40 @@ def bench_batch(batch: int, dtype: torch.dtype, vllm, args: argparse.Namespace) 
                 return sampled_token_scores(logits, token_ids, programs_per_row=p, block_size=b)
 
             arms.append((f"fused p={programs} blk={block}", 1 if programs == 1 else 2, call))
+    return arms
 
+
+def event_phase(batch: int, dtype: torch.dtype, vllm, args: argparse.Namespace) -> list[dict]:
+    """Event time, temporary memory and accuracy of every arm at one batch size. Must run before any profiler pass."""
+    logits, token_ids = make_inputs(batch, args.vocab, dtype, args.keep, seed=batch)
+    ref = sampled_token_scores_reference(logits, token_ids)
+    rows = []
+    for name, launches, call in build_arms(logits, token_ids, vllm, args):
+        row = {"batch": batch, "arm": name, "launches": launches, **time_arm(call, args.warmup, args.reps)}
+        row.update(accuracy(call(), ref))
+        rows.append(row)
+    return rows
+
+
+def gpu_phase(batch: int, rows: list[dict], dtype: torch.dtype, vllm, args: argparse.Namespace) -> None:
+    """Add ``gpu_us`` to the rows of one batch size, on the same inputs (``make_inputs`` is seeded by the batch)."""
+    logits, token_ids = make_inputs(batch, args.vocab, dtype, args.keep, seed=batch)
+    for row, (name, _, call) in zip(rows, build_arms(logits, token_ids, vllm, args), strict=True):
+        assert row["arm"] == name
+        row["gpu_us"] = gpu_time_us(call, args.profile_reps)
+
+
+def print_table(batch: int, rows: list[dict]) -> None:
     print(f"\nB={batch}")
     print(f"  {'arm':<24}{'gpu us':>9}{'vs vllm':>9}{'event us':>10}{'p95 us':>9}{'launches':>10}{'temp':>12}"
           f"{'max err':>10}{'p99 err':>10}{'rank!=':>8}")  # fmt: skip
-    rows = []
-    baseline_us = None
-    for name, launches, call in arms:
-        row = {"batch": batch, "arm": name, "launches": launches, **time_arm(call, args.warmup, args.reps)}
-        row["gpu_us"] = gpu_time_us(call, args.profile_reps)
-        row.update(accuracy(call(), ref))
-        if name == "vllm":
-            baseline_us = row["gpu_us"]
+    baseline_us = next((row["gpu_us"] for row in rows if row["arm"] == "vllm"), None)
+    for row in rows:
         speedup = f"{baseline_us / row['gpu_us']:.2f}x" if baseline_us and row["gpu_us"] else "-"
-        print(f"  {name:<24}{row['gpu_us']:>9.1f}{speedup:>9}{row['median_us']:>10.1f}{row['p95_us']:>9.1f}"
+        launches = row["launches"]
+        print(f"  {row['arm']:<24}{row['gpu_us']:>9.1f}{speedup:>9}{row['median_us']:>10.1f}{row['p95_us']:>9.1f}"
               f"{launches if launches > 0 else 'many':>10}{row['temp_bytes']:>12,}"
               f"{row['max_abs_err']:>10.1e}{row['p99_abs_err']:>10.1e}{row['rank_mismatches']:>8}")  # fmt: skip
-        rows.append(row)
-    return rows
 
 
 def main() -> None:
@@ -206,10 +223,17 @@ def main() -> None:
     print(f"device={torch.cuda.get_device_name()} torch={torch.__version__} vocab={args.vocab} dtype={args.dtype} "
           f"keep={args.keep} reps={args.reps} vllm={'yes' if vllm else 'not installed, arm skipped'}")  # fmt: skip
 
-    rows = []
+    # Phase 1: all event timing. Phase 2: all profiler passes. See the module docstring for why they do not mix.
+    by_batch = {}
     for batch in args.batch_sizes:
-        rows.extend(bench_batch(batch, dtype, vllm, args))
+        by_batch[batch] = event_phase(batch, dtype, vllm, args)
         torch.cuda.empty_cache()
+    rows = []
+    for batch, batch_rows in by_batch.items():
+        gpu_phase(batch, batch_rows, dtype, vllm, args)
+        torch.cuda.empty_cache()
+        print_table(batch, batch_rows)
+        rows.extend(batch_rows)
 
     if args.json:
         meta = {"device": torch.cuda.get_device_name(), "torch": torch.__version__, **vars(args)}

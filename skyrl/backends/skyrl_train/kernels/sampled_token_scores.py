@@ -55,11 +55,12 @@ import torch
 import triton
 import triton.language as tl
 
-# Default layout, fitted to the H100 sweep in the module docstring (within 3% of the best measured layout at every
-# batch size from 1 to 1,024 for bf16). Other GPUs and vocabulary sizes are not measured.
+# Default layout, fitted to the H100 sweep in the module docstring. Against the best measured layout at batch sizes
+# 1 to 1,024 it is within 3.1% for bf16 and within 2% for fp32, except fp32 at 64 rows (6.6%, under 1 us).
+# Other GPUs and vocabulary sizes are not measured.
 _WIDE_BLOCK_SIZE = 4096
-_FP32_SMALL_BATCH_BLOCK_SIZE = 1024
-_FP32_SMALL_BATCH_MAX = 512
+_FP32_BLOCK_SIZE = 1024
+_FP32_WIDE_BLOCK_MAX_BATCH = 16
 _TARGET_PROGRAMS = 2048
 _MIN_PROGRAMS_PER_ROW = 8
 _MAX_PROGRAMS_PER_ROW = 32
@@ -182,14 +183,13 @@ def _scores_reduce_kernel(
 
 
 def default_block_size(batch_size: int, dtype: torch.dtype) -> int:
-    """Logits per tile: 4,096, except 1,024 for fp32 at ``batch_size <= 512``.
+    """Logits per tile: 4,096, except 1,024 for fp32 above 16 rows.
 
     A tile is one vector load, so a larger tile keeps more bytes in flight per program. fp32 rows are twice the
-    bytes of bf16 / fp16 rows, and at small and medium batch the narrower tile measured faster for them. The fp32
-    value above 512 rows rests on one measured batch size (1,024).
+    bytes of bf16 / fp16 rows, and above 16 rows the narrower tile measured faster for them.
     """
-    if dtype == torch.float32 and batch_size <= _FP32_SMALL_BATCH_MAX:
-        return _FP32_SMALL_BATCH_BLOCK_SIZE
+    if dtype == torch.float32 and batch_size > _FP32_WIDE_BLOCK_MAX_BATCH:
+        return _FP32_BLOCK_SIZE
     return _WIDE_BLOCK_SIZE
 
 

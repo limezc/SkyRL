@@ -178,11 +178,12 @@ def test_layouts_agree_at_a_deployed_vocabulary_size(sts):
 
 @interpreted_only
 def test_default_layout(sts):
-    """The rule fitted to the H100 sweep: tile 4,096 (1,024 for fp32 up to 512 rows), 8 to 32 programs per row."""
+    """The rule fitted to the H100 sweep: tile 4,096 (1,024 for fp32 above 16 rows), 8 to 32 programs per row."""
     assert sts.default_block_size(512, torch.bfloat16) == 4096
     assert sts.default_block_size(1, torch.float16) == 4096
-    assert sts.default_block_size(512, torch.float32) == 1024
-    assert sts.default_block_size(513, torch.float32) == 4096
+    assert sts.default_block_size(16, torch.float32) == 4096
+    assert sts.default_block_size(17, torch.float32) == 1024
+    assert sts.default_block_size(1024, torch.float32) == 1024
     tiles = 38  # 151,936 logits in tiles of 4,096
     assert [sts.default_programs_per_row(b, tiles) for b in (1, 64, 128, 256, 1024, 4096)] == [32, 32, 16, 8, 8, 8]
     assert sts.default_programs_per_row(1, 5) == 5  # at most one program per tile
@@ -191,12 +192,14 @@ def test_default_layout(sts):
 
 @interpreted_only
 def test_default_layout_is_used_and_correct(sts):
-    """No layout arguments: 12,000 logits are 3 tiles of 4,096 for bf16 (3 programs) and 12 of 1,024 for fp32 (8)."""
+    """No layout arguments. 12,000 logits: 3 tiles of 4,096 at 3 rows; 12 tiles of 1,024 for fp32 at 17 rows."""
     g = torch.Generator().manual_seed(13)
-    logits = torch.randn(3, 12_000, generator=g) * 4
-    token_ids = torch.tensor([0, 6000, 11_999])
+    logits = torch.randn(17, 12_000, generator=g) * 4
+    token_ids = torch.randint(0, 12_000, (17,), generator=g)
+    token_ids[0], token_ids[-1] = 0, 11_999
     _check(sts, logits, token_ids, block_size=None, programs_per_row=None)
-    _check(sts, logits.bfloat16(), token_ids, block_size=None, programs_per_row=None)
+    _check(sts, logits[:3], token_ids[:3], block_size=None, programs_per_row=None)
+    _check(sts, logits[:3].bfloat16(), token_ids[:3], block_size=None, programs_per_row=None)
 
 
 @interpreted_only
