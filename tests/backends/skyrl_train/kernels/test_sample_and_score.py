@@ -66,24 +66,38 @@ def _inputs(batch, vocab, dtype=torch.float32, seed=0, scale=3.0):
     return logits, seeds, positions
 
 
-def _check(sas, scores_reference, logits, temperature, seeds, positions, banned=None, num_banned=None, **layout):
-    """Token = argmax of the reference noised values; logprob and rank = the fp64 reference on the processed row."""
-    tokens, logprobs, ranks = sas.sample_and_score(logits, temperature, seeds, positions, banned, num_banned, **layout)
+def _check(
+    sas, scores_reference, logits, temperature, seeds, positions, banned=None, num_banned=None,
+    top_k=None, top_p=None, **kwargs,
+):  # fmt: skip
+    """Token = argmax of the reference noised values; logprob and rank = the fp64 reference on the processed row.
+
+    With top-k / top-p the processed row is the reference kept set. Rows whose top-p target is within ``2e-5`` of a
+    prefix mass are not compared: there the fp32 kernel may keep one token more or less than the fp64 reference.
+    """
+    tokens, logprobs, ranks = sas.sample_and_score(
+        logits, temperature, seeds, positions, banned, num_banned, top_k=top_k, top_p=top_p, **kwargs
+    )
     batch, vocab = logits.shape
     assert tokens.shape == (batch,) and tokens.dtype == torch.int64
     assert logprobs.shape == (batch, 1) and logprobs.dtype == torch.float32
     assert ranks.shape == (batch,) and ranks.dtype == torch.int64
 
     processed = sas.processed_logits_reference(logits, temperature, banned, num_banned)
+    clear = torch.ones(batch, dtype=torch.bool)
+    if top_k is not None or top_p is not None:
+        processed, margin = sas.top_k_top_p_reference(processed, top_k, top_p)
+        clear = margin > 2e-5
+        assert clear.float().mean() >= 0.5
     noised = processed.double() + sas.gumbel_noise_reference(seeds, positions, vocab)
     noised = torch.where((temperature == 0).unsqueeze(-1), processed.double(), noised)
     # The kernel's noise is fp32 with a series for one logarithm, so allow a near-tie to resolve either way.
     picked = noised.gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
-    assert torch.all(picked >= noised.max(dim=-1).values - 1e-4), (tokens, noised.argmax(dim=-1))
+    assert torch.all((picked >= noised.max(dim=-1).values - 1e-4)[clear]), (tokens, noised.argmax(dim=-1))
 
     ref_logprobs, ref_ranks = scores_reference(processed, tokens)
-    assert torch.equal(ranks, ref_ranks)
-    torch.testing.assert_close(logprobs.double(), ref_logprobs, atol=2e-5, rtol=0, equal_nan=True)
+    assert torch.equal(ranks[clear], ref_ranks[clear])
+    torch.testing.assert_close(logprobs.double()[clear], ref_logprobs[clear], atol=2e-5, rtol=0, equal_nan=True)
     return tokens, logprobs, ranks
 
 
@@ -223,6 +237,148 @@ def test_default_layout_strided_rows_and_deployed_vocabulary(sas, scores_referen
     _check(sas, scores_reference, logits, torch.tensor([1.0, 0.6]), seeds[:2], positions[:2], stop)
 
 
+# ---- Two-pass layout: the noise only in the tiles that can win.
+
+
+@interpreted_only
+@pytest.mark.parametrize("block_size,programs_per_row", LAYOUTS)
+@pytest.mark.parametrize("scale", [0.05, 3.0, 12.0])
+def test_two_pass_draws_the_same_token(sas, scores_reference, block_size, programs_per_row, scale):
+    """Flat rows skip no tile, peaked rows skip nearly all: the token, the rank and the logprob do not change."""
+    logits, seeds, positions = _inputs(6, 600, seed=int(scale * 100) + block_size, scale=scale)
+    logits[4, [100, 550]] = logits[4].max() + 1.0  # a tie for the row max in different tiles
+    temperature = torch.tensor([1.0, 0.6, 1.3, 0.0, 0.0, 2.5])
+    stop = torch.tensor([[int(logits[r].argmax()), 7] for r in range(6)], dtype=torch.int32)
+    num_banned = torch.tensor([2, 0, 1, 2, 0, 1])
+    layout = dict(block_size=block_size, programs_per_row=programs_per_row)
+    one = sas.sample_and_score(logits, temperature, seeds, positions, stop, num_banned, **layout)
+    two = _check(
+        sas, scores_reference, logits, temperature, seeds, positions, stop, num_banned, two_pass=True, **layout
+    )
+    assert torch.equal(two[0], one[0])
+    assert torch.equal(two[2], one[2])
+    torch.testing.assert_close(two[1], one[1], atol=2e-5, rtol=0)
+
+
+@interpreted_only
+def test_noise_bound_covers_the_largest_noise(sas):
+    """The skip rule is exact only if no lane can draw more noise than ``GUMBEL_NOISE_MAX``."""
+    smallest_uniform = 0.5 * 2.0**-32
+    assert -math.log(-math.log1p(-smallest_uniform)) < sas.GUMBEL_NOISE_MAX - 1e-3
+    noise = sas.gumbel_noise_reference(torch.arange(40) * 7919, torch.arange(40) * 31, 50_000)
+    assert noise.max() < sas.GUMBEL_NOISE_MAX
+
+
+# ---- Top-k / top-p.
+
+FILTERS = [  # (top_k, top_p) per row; 0 and 1.0 mean "off"
+    ([1, 5, 40, 0, 0, 0], [1.0, 1.0, 1.0, 0.5, 0.9, 0.99]),
+    ([20, 20, 3, 200, 50, 0], [0.95, 0.5, 0.99, 0.9, 0.3, 1.0]),
+]
+
+
+@interpreted_only
+@pytest.mark.parametrize("block_size,programs_per_row", [(16, 2), (64, 1), (64, 8), (256, 3)])
+@pytest.mark.parametrize("filters", FILTERS)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_top_k_top_p_matches_reference(sas, scores_reference, block_size, programs_per_row, filters, dtype):
+    """bf16 rows have many equal logits, so the cutoff often falls inside a group of ties."""
+    logits, seeds, positions = _inputs(6, 700, dtype, seed=block_size + len(filters[0]), scale=2.0)
+    temperature = torch.tensor([1.0, 0.6, 1.3, 0.0, 1.0, 0.8])
+    _check(
+        sas, scores_reference, logits, temperature, seeds, positions,
+        top_k=torch.tensor(filters[0]), top_p=torch.tensor(filters[1]),
+        block_size=block_size, programs_per_row=programs_per_row,
+    )  # fmt: skip
+
+
+@interpreted_only
+@pytest.mark.parametrize("block_size,programs_per_row", [(32, 2), (64, 8)])
+def test_top_k_keeps_the_lowest_ids_of_a_tie(sas, block_size, programs_per_row):
+    """Ten tokens share the cutoff logit, spread over the tiles. Top-k = 5 keeps 2 above them and the first 3."""
+    rows = 60
+    row = torch.full((300,), -5.0)
+    row[[20, 250]] = 2.5
+    tied = [3, 17, 40, 41, 90, 133, 180, 222, 260, 299]
+    row[tied] = 2.0
+    logits = row.expand(rows, 300).contiguous()
+    g = torch.Generator().manual_seed(1)
+    seeds = torch.randint(-(2**62), 2**62, (rows,), generator=g)
+    positions = torch.randint(0, 9999, (rows,), generator=g)
+    tokens, logprobs, ranks = sas.sample_and_score(
+        logits, torch.ones(rows), seeds, positions, top_k=torch.full((rows,), 5),
+        block_size=block_size, programs_per_row=programs_per_row,
+    )  # fmt: skip
+    assert set(tokens.tolist()) == {20, 250, 3, 17, 40}
+    total = 2 * math.exp(2.5) + 3 * math.exp(2.0)
+    at_cutoff = torch.isin(tokens, torch.tensor([3, 17, 40]))
+    torch.testing.assert_close(
+        logprobs[at_cutoff, 0], torch.full((int(at_cutoff.sum()),), 2.0 - math.log(total)), atol=2e-5, rtol=0
+    )
+    assert set(ranks[at_cutoff].tolist()) == {5}  # 2 above + the 3 kept copies, not all 10
+    assert set(ranks[~at_cutoff].tolist()) == {2}
+
+
+@interpreted_only
+def test_top_p_keeps_the_fewest_copies_of_a_tie(sas):
+    """Mass 0.5 on one token and 0.05 on each of ten tied tokens. Top-p 0.62 needs 3 of the ten: the lowest ids."""
+    rows = 60
+    row = torch.full((200,), -INF)
+    row[77] = math.log(0.5)
+    tied = [5, 30, 31, 64, 100, 120, 150, 160, 190, 199]
+    row[tied] = math.log(0.05)
+    logits = row.expand(rows, 200).contiguous()
+    g = torch.Generator().manual_seed(2)
+    seeds = torch.randint(-(2**62), 2**62, (rows,), generator=g)
+    positions = torch.randint(0, 9999, (rows,), generator=g)
+    tokens, logprobs, _ = sas.sample_and_score(
+        logits, torch.ones(rows), seeds, positions, top_p=torch.full((rows,), 0.62),
+        block_size=32, programs_per_row=3,
+    )  # fmt: skip
+    assert set(tokens.tolist()) == {77, 5, 30, 31}
+    assert logprobs[tokens == 77, 0][0].item() == pytest.approx(math.log(0.5 / 0.65), abs=2e-5)
+
+
+@interpreted_only
+def test_top_k_one_and_tiny_top_p_are_greedy(sas):
+    logits, seeds, positions = _inputs(4, 500, seed=11)
+    for kwargs in (dict(top_k=torch.ones(4, dtype=torch.int64)), dict(top_p=torch.full((4,), 1e-6))):
+        tokens, logprobs, ranks = sas.sample_and_score(
+            logits, torch.ones(4), seeds, positions, block_size=64, programs_per_row=2, **kwargs
+        )
+        assert torch.equal(tokens, logits.argmax(dim=-1))
+        assert torch.all(logprobs == 0.0) and torch.all(ranks == 1)
+
+
+@interpreted_only
+def test_rows_with_the_filter_off_match_the_unfiltered_draw(sas):
+    """top_k 0 or >= V and top_p >= 1 mean "off", also when other rows of the batch use a filter."""
+    logits, seeds, positions = _inputs(4, 500, seed=12)
+    temperature = torch.tensor([1.0, 0.7, 0.0, 1.0])
+    layout = dict(block_size=64, programs_per_row=2)
+    plain = sas.sample_and_score(logits, temperature, seeds, positions, two_pass=True, **layout)
+    mixed = sas.sample_and_score(
+        logits, temperature, seeds, positions,
+        top_k=torch.tensor([0, 500, 9999, 3]), top_p=torch.tensor([1.0, 1.0, 1.5, 0.9]), **layout,
+    )  # fmt: skip
+    assert torch.equal(mixed[0][:3], plain[0][:3]) and torch.equal(mixed[2][:3], plain[2][:3])
+    torch.testing.assert_close(mixed[1][:3], plain[1][:3], atol=2e-5, rtol=0)
+
+
+@interpreted_only
+def test_top_k_top_p_with_bans_and_peaked_rows(sas, scores_reference):
+    """The stop tokens hold most of the mass and are banned: the kept set is built from what is left."""
+    logits, seeds, positions = _inputs(6, 900, torch.bfloat16, seed=13, scale=6.0)
+    stop = torch.tensor([[11, 600]] * 6, dtype=torch.int32)
+    logits[:, [11, 600]] = 60.0
+    _check(
+        sas, scores_reference, logits, torch.tensor([1.0, 0.6, 0.6, 0.0, 1.0, 0.6]), seeds, positions, stop,
+        torch.tensor([2, 2, 0, 2, 1, 2]),
+        top_k=torch.tensor([20, 20, 20, 20, 0, 0]), top_p=torch.tensor([0.95, 0.95, 0.95, 0.95, 0.95, 1.0]),
+        block_size=64, programs_per_row=4,
+    )  # fmt: skip
+
+
 @interpreted_only
 def test_rejects_unsupported_inputs(sas):
     logits, seeds, positions = _inputs(2, 10)
@@ -237,5 +393,9 @@ def test_rejects_unsupported_inputs(sas):
         sas.sample_and_score(logits, temperature, seeds, positions, None, torch.zeros(2))
     with pytest.raises(ValueError, match="power of two"):
         sas.sample_and_score(logits, temperature, seeds, positions, block_size=48)
+    with pytest.raises(ValueError, match="two_pass"):
+        sas.sample_and_score(logits, temperature, seeds, positions, top_p=torch.ones(2), two_pass=False)
+    with pytest.raises(ValueError, match="top_k"):
+        sas.sample_and_score(logits, temperature, seeds, positions, top_k=torch.ones(3))
     tokens, logprobs, ranks = sas.sample_and_score(logits[:0], temperature[:0], seeds[:0], positions[:0])
     assert tokens.shape == (0,) and logprobs.shape == (0, 1) and ranks.shape == (0,)

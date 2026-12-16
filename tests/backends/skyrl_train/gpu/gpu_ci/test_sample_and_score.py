@@ -4,9 +4,14 @@ Run with:
 uv run --isolated --extra dev --extra fsdp pytest tests/backends/skyrl_train/gpu/gpu_ci/test_sample_and_score.py
 
 The reference is vLLM's own tail on the same inputs: an fp32 copy, ``-inf`` at the banned tokens (what
-``_bias_kernel`` writes for ``min_tokens``), ``apply_temperature``, ``gumbel_sample`` and ``compute_topk_scores``.
-The token and the rank must be equal; the logprob may differ by fp32 rounding. A vLLM bump that changes the Gumbel
-noise fails ``test_same_token_as_vllm``: update the copied helpers in ``kernels/sample_and_score.py`` then.
+``_bias_kernel`` writes for ``min_tokens``), ``apply_temperature``, ``apply_top_k_top_p``, ``gumbel_sample`` and
+``compute_topk_scores``. Without top-k / top-p the token and the rank must be equal; the logprob may differ by
+fp32 rounding. A vLLM bump that changes the Gumbel noise fails ``test_same_token_as_vllm``: update the copied
+helpers in ``kernels/sample_and_score.py`` then.
+
+With top-k / top-p the hard reference is the fp64 kept-set rule (``top_k_top_p_reference``). vLLM 0.33.0 follows
+the same rule, but its top-p-only kernel for batches above 64 leaves some fully peaked rows unmasked (measured:
+4 of 256 captured rollout rows), so the comparison with vLLM allows a small share of rows to differ.
 
 The tie, ban and layout rules are also covered on CPU in
 ``tests/backends/skyrl_train/kernels/test_sample_and_score.py``.
@@ -21,6 +26,7 @@ from skyrl.backends.skyrl_train.kernels.sample_and_score import (  # noqa: E402
     gumbel_noise_reference,
     processed_logits_reference,
     sample_and_score,
+    top_k_top_p_reference,
 )
 from skyrl.backends.skyrl_train.kernels.sampled_token_scores import (  # noqa: E402
     sampled_token_scores_reference,
@@ -42,7 +48,7 @@ def _inputs(batch: int, vocab: int, dtype: torch.dtype, seed: int, scale: float 
     return logits, temperature, seeds, positions
 
 
-def _vllm_tail(logits, temperature, seeds, positions, banned=None, num_banned=None):
+def _vllm_tail(logits, temperature, seeds, positions, banned=None, num_banned=None, top_k=None, top_p=None):
     """vLLM 0.33's sampling tail for ``logprobs=0`` / ``processed_logprobs``: ``(tokens, logprobs, ranks)``."""
     gumbel = pytest.importorskip("vllm.v1.worker.gpu.sample.gumbel")
     logprob = pytest.importorskip("vllm.v1.worker.gpu.sample.logprob")
@@ -54,6 +60,9 @@ def _vllm_tail(logits, temperature, seeds, positions, banned=None, num_banned=No
             processed[row, banned[row, :count].long()] = float("-inf")
     idx_mapping = torch.arange(batch, dtype=torch.int32, device="cuda")
     gumbel.apply_temperature(processed, idx_mapping, temperature)
+    if top_k is not None or top_p is not None:
+        sampler = pytest.importorskip("vllm.v1.sample.ops.topk_topp_sampler")
+        processed = sampler.apply_top_k_top_p(processed, top_k, top_p)
     tokens = gumbel.gumbel_sample(
         processed, idx_mapping, temperature, seeds, positions, apply_temperature=False, is_drafting=False
     )
@@ -129,3 +138,71 @@ def test_input_logits_are_not_modified():
     banned = torch.tensor([STOP_TOKENS] * 8, dtype=torch.int32, device="cuda")
     sample_and_score(logits, temperature, seeds, positions, banned)
     assert torch.equal(logits, before)
+
+
+# ---- Two-pass layout and top-k / top-p.
+
+
+@pytest.mark.parametrize("block_size,programs_per_row", LAYOUTS)
+@pytest.mark.parametrize("scale", [0.05, 4.0, 12.0])
+@pytest.mark.parametrize("batch", [1, 64])
+def test_two_pass_same_token_as_vllm(block_size, programs_per_row, scale, batch):
+    """The noise only in the tiles that can win: flat rows skip no tile, peaked rows nearly all. Same result."""
+    logits, temperature, seeds, positions = _inputs(batch, VOCAB, torch.bfloat16, seed=batch + 1, scale=scale)
+    banned = torch.tensor([STOP_TOKENS] * batch, dtype=torch.int32, device="cuda")
+    expected = _vllm_tail(logits, temperature, seeds, positions, banned)
+    tokens, logprobs, ranks = sample_and_score(
+        logits, temperature, seeds, positions, banned,
+        two_pass=True, block_size=block_size, programs_per_row=programs_per_row,
+    )  # fmt: skip
+    assert torch.equal(tokens, expected[0])
+    assert torch.equal(ranks, expected[2])
+    torch.testing.assert_close(logprobs, expected[1], atol=5e-5, rtol=0)
+
+
+def _filters(batch: int, top_k: int, top_p: float):
+    k = torch.full((batch,), top_k if top_k else VOCAB, dtype=torch.int32, device="cuda")
+    p = torch.full((batch,), top_p, dtype=torch.float32, device="cuda")
+    return k, p
+
+
+FILTERS = [(0, 0.95), (20, 0.95), (20, 1.0), (1, 1.0), (200, 0.5), (0, 0.3)]
+
+
+@pytest.mark.parametrize("block_size,programs_per_row", [(None, None), (1024, 16), (4096, 8)])
+@pytest.mark.parametrize("top_k,top_p", FILTERS)
+@pytest.mark.parametrize("dtype,scale", [(torch.bfloat16, 4.0), (torch.float32, 4.0), (torch.bfloat16, 0.3)])
+def test_top_k_top_p_matches_fp64_reference(block_size, programs_per_row, top_k, top_p, dtype, scale):
+    """Kept set by a stable fp64 sort; token from the reference noise; logprob and rank from fp64."""
+    batch = 48
+    logits, temperature, seeds, positions = _inputs(batch, VOCAB, dtype, seed=top_k + 7, scale=scale)
+    k, p = _filters(batch, top_k, top_p)
+    tokens, logprobs, ranks = sample_and_score(
+        logits, temperature, seeds, positions, top_k=k, top_p=p,
+        block_size=block_size, programs_per_row=programs_per_row,
+    )  # fmt: skip
+    filtered, margin = top_k_top_p_reference(processed_logits_reference(logits, temperature), k, p)
+    clear = (margin > 2e-5).cuda()
+    assert clear.float().mean() >= 0.5
+    noised = filtered.double() + gumbel_noise_reference(seeds, positions, VOCAB).cuda()
+    noised = torch.where((temperature == 0).unsqueeze(-1), filtered.double(), noised)
+    picked = noised.gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
+    assert torch.all((picked >= noised.max(dim=-1).values - 1e-4)[clear])
+    ref_logprobs, ref_ranks = sampled_token_scores_reference(filtered, tokens)
+    assert torch.equal(ranks[clear], ref_ranks[clear])
+    torch.testing.assert_close(logprobs.double()[clear], ref_logprobs[clear], atol=5e-5, rtol=0)
+
+
+@pytest.mark.parametrize("top_k,top_p", FILTERS)
+@pytest.mark.parametrize("batch", [16, 256])
+def test_top_k_top_p_agrees_with_vllm(top_k, top_p, batch):
+    """Batch 16 takes vLLM's split top-p pipeline, batch 256 its monolithic kernel."""
+    logits, _, seeds, positions = _inputs(batch, VOCAB, torch.bfloat16, seed=top_k + batch)
+    temperature = torch.full((batch,), 0.6, device="cuda")
+    k, p = _filters(batch, top_k, top_p)
+    expected = _vllm_tail(
+        logits, temperature, seeds, positions, top_k=k if top_k else None, top_p=p if top_p < 1.0 else None
+    )
+    tokens, logprobs, ranks = sample_and_score(logits, temperature, seeds, positions, top_k=k, top_p=p)
+    same = (tokens == expected[0]) & (ranks == expected[2]) & ((logprobs - expected[1]).abs().squeeze(-1) < 1e-4)
+    assert same.float().mean() >= 0.97, f"{int((~same).sum())} of {batch} rows differ from vLLM"

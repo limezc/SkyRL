@@ -26,12 +26,31 @@ vLLM 0.33.0's helpers (``vllm/v1/worker/gpu/sample/gumbel.py``, Apache-2.0), kep
 and runs under Triton's CPU interpreter without vLLM. The GPU test compares tokens with vLLM's ``gumbel_sample``;
 a vLLM bump that changes the noise fails that test. Ties in the noised value go to the lowest token id, as in vLLM.
 
-Not supported; the caller must use the stock path: top-k, top-p, min-p, logit bias, allowed token ids, custom
-logits processors, structured output, speculative decoding, fp64 noise, more than ``MAX_BANNED_TOKENS`` banned
+Two layouts:
+
+- One-pass (``two_pass=False``, the default without a filter): the first launch adds the noise to every lane, as
+  described above.
+- Two-pass (``two_pass=True``): the first launch (``_stats_partial_kernel``) reads the logits once for the
+  logsumexp values and the tile maxes, without noise. Then one program per row (``_select_kernel``) reads again
+  only the tiles that can matter. It starts from the noised value of the row-max token and skips every tile whose
+  max plus the largest possible noise (``GUMBEL_NOISE_MAX``) is below the best value so far. On rollout rows most
+  tiles are skipped; on a flat row none is, and that row costs a second full read in one program.
+
+Top-k / top-p (two-pass only) are applied in ``_select_kernel`` before the draw. The kept set is a prefix of the
+tokens ordered by (logit descending, token id ascending): the first ``k``, then the shortest prefix of those whose
+mass reaches ``p`` times the mass of the first ``k``. ``_search_cutoff`` finds the logit of the last kept token by
+halving the candidate values, reading only the tiles whose max is above the current lower bound; for top-p it
+first walks down the sorted tile maxes to raise that bound. This is vLLM's rule with a different search, so a row
+whose prefix mass is within fp32 rounding of the target can keep one token more or less than vLLM. The logprob is
+under the kept set; the rank counts kept tokens only.
+
+Not supported; the caller must use the stock path: min-p, logit bias, allowed token ids, custom logits processors,
+structured output, speculative decoding, sampling-mask capture, fp64 noise, more than ``MAX_BANNED_TOKENS`` banned
 tokens in a row.
 
-Status: runs under Triton's CPU interpreter (``tests/backends/skyrl_train/kernels``) and compiles for ``sm_90``.
-Not run on a GPU yet. Nothing in the inference path calls this module.
+Status: the one-pass layout is measured on one H100 (2.5x faster than the vLLM tail at 512 to 1,024 rows, same
+tokens). The two-pass layout and top-k / top-p run under Triton's CPU interpreter and compile for ``sm_90``; they
+are not run on a GPU yet. Nothing in the inference path calls this module.
 """
 
 from __future__ import annotations
@@ -46,6 +65,15 @@ from skyrl.backends.skyrl_train.kernels.sampled_token_scores import (
 )
 
 MAX_BANNED_TOKENS = 8
+# Upper bound of the Gumbel noise the helpers below can produce. The smallest uniform is 0.5 * 2**-32, which gives
+# -log(-log1p(-u)) = 22.8739; the rest is margin for fp32 rounding. A lane whose logit is more than this below the
+# best noised value found so far cannot win.
+GUMBEL_NOISE_MAX = 22.876
+# Cap on the sweeps of one cutoff search. A search halves the distinct candidate values each sweep, so real rows
+# need a few sweeps; the cap only bounds the loop on adversarial data.
+_MAX_SEARCH_SWEEPS = 64
+# Triton reads module globals inside a kernel only when they are constexpr.
+_GUMBEL_NOISE_MAX = tl.constexpr(GUMBEL_NOISE_MAX)
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _INT32_MAX = 2**31 - 1
 
@@ -268,6 +296,378 @@ def _sample_reduce_kernel(
     tl.store(rank_ptr + row, rank.to(tl.int64))
 
 
+@triton.jit
+def _stats_partial_kernel(
+    m_ptr,  # [B, P] fp32
+    s_ptr,  # [B, P] fp32
+    tile_max_ptr,  # [B, num_tiles] fp32
+    logits_ptr,
+    logits_stride,
+    temperature_ptr,
+    banned_ptr,
+    num_banned_ptr,
+    vocab_size,
+    num_tiles,
+    tiles_per_program,
+    programs_per_row,
+    BLOCK: tl.constexpr,
+    MAX_BANNED: tl.constexpr,
+):
+    """Grid ``(B, P)``, first launch of the two-pass layout: the logsumexp partials and the max of every tile.
+
+    This is ``_sample_partial_kernel`` without the noise. It is the only full read of the logits.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    part = tl.program_id(1)
+    row_ptr = logits_ptr + row * logits_stride
+    temp = tl.load(temperature_ptr + row)
+    temp_div = tl.where(temp == 0.0, 1.0, temp)
+    row_banned_ptr = banned_ptr + row * MAX_BANNED
+    num_banned = tl.load(num_banned_ptr + row)
+
+    m = float("-inf")
+    s = 0.0
+    first_tile = part * tiles_per_program
+    last_tile = tl.minimum(first_tile + tiles_per_program, num_tiles)
+    for tile in range(first_tile, last_tile):
+        x, in_row, offs = _processed_tile(row_ptr, tile, vocab_size, temp_div, row_banned_ptr, num_banned, BLOCK)
+        tile_max = tl.max(x)
+        tl.store(tile_max_ptr + row * num_tiles + tile, tile_max)
+        u = tl.maximum(m, tile_max)
+        shift = tl.where(u == float("-inf"), 0.0, u)
+        s = s * tl.exp(m - shift) + tl.sum(tl.exp(x - shift))
+        m = u
+
+    out = row * programs_per_row + part
+    tl.store(m_ptr + out, m)
+    tl.store(s_ptr + out, s)
+
+
+@triton.jit
+def _bracket_sweep(
+    row_ptr,
+    row_tile_max_ptr,
+    num_tiles,
+    vocab_size,
+    temp_div,
+    banned_ptr,
+    num_banned,
+    floor,
+    lo,
+    mid,
+    hi,
+    shift,
+    USE_MASS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One sweep for a cutoff search, over the tiles that hold candidates.
+
+    Candidates are the values ``>= floor`` in the bracket ``(lo, hi]``, so a tile is read only if its max is above
+    ``lo`` and at least ``floor``. Returns the statistic of the lanes above ``mid`` (their count, or with
+    ``USE_MASS`` their ``sum(exp(x - shift))``) and the min and max of the candidates in ``(lo, mid]`` and in
+    ``(mid, hi]``. ``mid >= lo``, so the tiles that are not read hold no lane above ``mid``.
+    """
+    stat = tl.zeros((), dtype=tl.float32)
+    low_min = tl.full((), float("inf"), tl.float32)
+    low_max = tl.full((), float("-inf"), tl.float32)
+    high_min = tl.full((), float("inf"), tl.float32)
+    high_max = tl.full((), float("-inf"), tl.float32)
+    for tile in range(0, num_tiles):
+        tile_max = tl.load(row_tile_max_ptr + tile)
+        if (tile_max > lo) & (tile_max >= floor):
+            x, in_row, offs = _processed_tile(row_ptr, tile, vocab_size, temp_div, banned_ptr, num_banned, BLOCK)
+            above = in_row & (x > mid)
+            if USE_MASS:
+                stat += tl.sum(tl.where(above, tl.exp(x - shift), 0.0))
+            else:
+                stat += tl.sum(above.to(tl.float32))
+            candidate = in_row & (x >= floor) & (x > lo) & (x <= hi)
+            low = candidate & (x <= mid)
+            high = candidate & (x > mid)
+            low_min = tl.minimum(low_min, tl.min(tl.where(low, x, float("inf"))))
+            low_max = tl.maximum(low_max, tl.max(tl.where(low, x, float("-inf"))))
+            high_min = tl.minimum(high_min, tl.min(tl.where(high, x, float("inf"))))
+            high_max = tl.maximum(high_max, tl.max(tl.where(high, x, float("-inf"))))
+    return stat, low_min, low_max, high_min, high_max
+
+
+@triton.jit
+def _search_cutoff(
+    row_ptr,
+    row_tile_max_ptr,
+    ordered,  # the tile maxes of the row, sorted descending, padded with -inf to PADDED_TILES
+    num_tiles,
+    vocab_size,
+    temp_div,
+    banned_ptr,
+    num_banned,
+    floor,
+    target,
+    row_max,
+    shift,
+    USE_MASS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PADDED_TILES: tl.constexpr,
+    MAX_SWEEPS: tl.constexpr,
+):
+    """The smallest candidate value ``v`` with ``stat(x > v) < target``. Candidates are the values ``>= floor``.
+
+    ``stat`` is the count of the lanes above ``v`` (top-k: ``target = k``) or their mass (top-p). It only grows as
+    ``v`` falls, so the answer is a boundary. The bracket ``(lo, hi]`` always holds it: ``hi`` passes the test and
+    every candidate ``<= lo`` fails it.
+
+    Step 1 (top-p only) raises ``lo`` without reading the whole row. It tests the 2nd, 3rd, 5th, 9th, ... largest
+    tile max. Testing the j-th one reads only the j - 1 tiles above it. The first one that fails the test becomes
+    ``lo``; for a row whose kept tokens sit in a few tiles that happens within the first tests.
+
+    Step 2 halves the candidates: each sweep tests the midpoint of the candidate values still in the bracket and
+    keeps the half that holds the boundary, with the min and max of the candidates in that half. When one distinct
+    value is left, it is the answer. Each sweep reads only the tiles whose max is above ``lo``.
+    """
+    lo = tl.full((), float("-inf"), tl.float32)
+    hi = row_max
+    if USE_MASS:
+        tiles = tl.arange(0, PADDED_TILES)
+        probe_index = tl.zeros((), dtype=tl.int32) + 1
+        searching = tl.zeros((), dtype=tl.int32) + 1
+        while (searching != 0) and (probe_index < num_tiles):
+            probe = tl.max(tl.where(tiles == probe_index, ordered, float("-inf")))
+            # Below the floor there are no candidates; a probe equal to the row max tests nothing new.
+            if (probe >= floor) & (probe < row_max):
+                stat, unused_a, unused_b, unused_c, unused_d = _bracket_sweep(
+                    row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, banned_ptr, num_banned,
+                    probe, probe, probe, hi, shift, USE_MASS, BLOCK,
+                )  # fmt: skip
+                if stat >= target:
+                    lo = probe
+                    searching = searching - 1
+            else:
+                if probe < floor:
+                    searching = searching - 1
+            probe_index = probe_index * 2
+
+    # The candidate range in the bracket. stat(x > row_max) = 0 < target, so `hi = row_max` passes the test.
+    unused, value_min, value_max, unused_min, unused_max = _bracket_sweep(
+        row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, banned_ptr, num_banned,
+        floor, lo, row_max, hi, shift, USE_MASS, BLOCK,
+    )  # fmt: skip
+    sweeps = tl.zeros((), dtype=tl.int32)
+    while (value_min < value_max) and (sweeps < MAX_SWEEPS):
+        mid = value_min + (value_max - value_min) * 0.5
+        # Two adjacent floats: the midpoint can round up to value_max, which would leave the upper half empty.
+        mid = tl.where(mid >= value_max, value_min, mid)
+        stat, low_min, low_max, high_min, high_max = _bracket_sweep(
+            row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, banned_ptr, num_banned,
+            floor, lo, mid, hi, shift, USE_MASS, BLOCK,
+        )  # fmt: skip
+        passes = stat < target
+        hi = tl.where(passes, mid, hi)
+        lo = tl.where(passes, lo, mid)
+        value_min = tl.where(passes, low_min, high_min)
+        value_max = tl.where(passes, low_max, high_max)
+        sweeps += 1
+    return value_max
+
+
+@triton.jit
+def _class_stats(
+    row_ptr,
+    row_tile_max_ptr,
+    num_tiles,
+    vocab_size,
+    temp_div,
+    banned_ptr,
+    num_banned,
+    value,
+    shift,
+    BLOCK: tl.constexpr,
+):
+    """Count and mass of the lanes above ``value`` and the count of the lanes equal to it."""
+    count_above = tl.zeros((), dtype=tl.float32)
+    mass_above = tl.zeros((), dtype=tl.float32)
+    count_equal = tl.zeros((), dtype=tl.float32)
+    for tile in range(0, num_tiles):
+        if tl.load(row_tile_max_ptr + tile) >= value:
+            x, in_row, offs = _processed_tile(row_ptr, tile, vocab_size, temp_div, banned_ptr, num_banned, BLOCK)
+            above = in_row & (x > value)
+            count_above += tl.sum(above.to(tl.float32))
+            mass_above += tl.sum(tl.where(above, tl.exp(x - shift), 0.0))
+            count_equal += tl.sum((in_row & (x == value)).to(tl.float32))
+    return count_above, mass_above, count_equal
+
+
+@triton.jit
+def _select_kernel(
+    token_ptr,  # [B] int64
+    logprob_ptr,  # [B] fp32
+    rank_ptr,  # [B] int64
+    m_ptr,
+    s_ptr,
+    tile_max_ptr,
+    logits_ptr,
+    logits_stride,
+    temperature_ptr,
+    seeds_ptr,
+    pos_ptr,
+    banned_ptr,
+    num_banned_ptr,
+    top_k_ptr,  # [B] int32; a row has no top-k when the value is <= 0 or >= vocab_size
+    top_p_ptr,  # [B] fp32; a row has no top-p when the value is >= 1
+    vocab_size,
+    num_tiles,
+    programs_per_row,
+    BLOCK: tl.constexpr,
+    MAX_BANNED: tl.constexpr,
+    PADDED_PROGRAMS: tl.constexpr,
+    PADDED_TILES: tl.constexpr,
+    FILTER: tl.constexpr,
+    MAX_SWEEPS: tl.constexpr,
+):
+    """Grid ``(B,)``, second launch of the two-pass layout: one program finishes one row.
+
+    It reads again only the tiles that can matter, chosen by the tile maxes from the first launch:
+
+    1. With top-k / top-p (``FILTER``): find the cutoff. The kept set is a prefix of the tokens in the order
+       (logit descending, token id ascending): the first ``k``, then the shortest prefix of those whose mass
+       reaches ``p`` times the mass of the first ``k``. It is described by ``cutoff``, the logit of its last token,
+       and ``tie_budget``, how many tokens equal to ``cutoff`` it holds (the lowest ids).
+    2. Draw the token: Gumbel-max over the kept lanes. Without a filter, a tile is skipped when its max plus the
+       largest possible noise is below the best noised value found so far.
+    3. Count the rank from the tiles whose max reaches the token's logit.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    part = tl.arange(0, PADDED_PROGRAMS)
+    valid = part < programs_per_row
+    base = row * programs_per_row
+    m = tl.load(m_ptr + base + part, mask=valid, other=float("-inf"))
+    s = tl.load(s_ptr + base + part, mask=valid, other=0.0)
+    row_max = tl.max(m)
+    shift = tl.where(row_max == float("-inf"), 0.0, row_max)
+    total = tl.sum(s * tl.exp(m - shift))
+
+    row_ptr = logits_ptr + row * logits_stride
+    temp = tl.load(temperature_ptr + row)
+    temp_div = tl.where(temp == 0.0, 1.0, temp)
+    seed = tl.load(seeds_ptr + row)
+    pos = tl.load(pos_ptr + row)
+    row_banned_ptr = banned_ptr + row * MAX_BANNED
+    num_banned = tl.load(num_banned_ptr + row)
+    row_tile_max_ptr = tile_max_ptr + row * num_tiles
+    tiles = tl.arange(0, PADDED_TILES)
+    tile_maxes = tl.load(row_tile_max_ptr + tiles, mask=tiles < num_tiles, other=float("-inf"))
+
+    # ---- 1. The cutoff of top-k / top-p.
+    filtered = tl.zeros((), dtype=tl.int32)
+    cutoff = tl.full((), float("-inf"), tl.float32)
+    tie_budget = tl.zeros((), dtype=tl.float32)
+    if FILTER:
+        k = tl.load(top_k_ptr + row)
+        p = tl.load(top_p_ptr + row)
+        k_active = (k > 0) & (k < vocab_size)
+        p_active = p < 1.0
+        if k_active | p_active:
+            filtered = filtered + 1
+            ordered = tl.sort(tile_maxes, descending=True)
+            k_float = k.to(tl.float32)
+            mass_k = total
+            if k_active:
+                # Each tile max is one token, so a token below the k-th largest tile max has k tokens ahead of
+                # it and is not in the top-k set. That value is the floor of the search.
+                floor_k = tl.max(tl.where(tiles == k - 1, ordered, float("-inf")))
+                cutoff = _search_cutoff(
+                    row_ptr, row_tile_max_ptr, ordered, num_tiles, vocab_size, temp_div, row_banned_ptr,
+                    num_banned, floor_k, k_float, row_max, shift, False, BLOCK, PADDED_TILES, MAX_SWEEPS,
+                )  # fmt: skip
+                count_above, mass_above, count_equal = _class_stats(
+                    row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, row_banned_ptr, num_banned,
+                    cutoff, shift, BLOCK,
+                )  # fmt: skip
+                tie_budget = tl.minimum(count_equal, k_float - count_above)
+                mass_k = mass_above + tie_budget * tl.exp(cutoff - shift)
+            if p_active:
+                # The top-p cutoff is at or above the top-k cutoff.
+                target = p * mass_k
+                cutoff = _search_cutoff(
+                    row_ptr, row_tile_max_ptr, ordered, num_tiles, vocab_size, temp_div, row_banned_ptr,
+                    num_banned, cutoff, target, row_max, shift, True, BLOCK, PADDED_TILES, MAX_SWEEPS,
+                )  # fmt: skip
+                count_above, mass_above, count_equal = _class_stats(
+                    row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, row_banned_ptr, num_banned,
+                    cutoff, shift, BLOCK,
+                )  # fmt: skip
+                # The fewest copies of the cutoff that bring the mass to the target; mass_above < target, so >= 1.
+                copies = tl.minimum(count_equal, tl.ceil((target - mass_above) / tl.exp(cutoff - shift)))
+                if k_active:
+                    copies = tl.minimum(copies, k_float - count_above)
+                tie_budget = tl.maximum(copies, 1.0)
+
+    # ---- 2. The draw.
+    # Start from the first lane that holds the row max. It is the first token in the kept order, so it is always
+    # kept, and its noised value is a lower bound of the winner's.
+    first_tile = tl.argmax(tile_maxes, axis=0)
+    x, in_row, offs = _processed_tile(row_ptr, first_tile, vocab_size, temp_div, row_banned_ptr, num_banned, BLOCK)
+    best_idx = first_tile * BLOCK + tl.argmax(x, axis=0)
+    best = row_max
+    noise_max = tl.zeros((), dtype=tl.float32)
+    if temp != 0.0:
+        best = row_max - tl.log(-_log1p_neg_stable(_murmur3_uniform32(seed, pos, best_idx)))
+        noise_max = noise_max + _GUMBEL_NOISE_MAX
+
+    kept_sum = tl.zeros((), dtype=tl.float32)
+    seen_ties = tl.zeros((), dtype=tl.float32)
+    for tile in range(0, num_tiles):
+        tile_max = tl.load(row_tile_max_ptr + tile)
+        # Filtered: the tiles that hold kept lanes. Unfiltered: the tiles that can still beat `best`.
+        if ((filtered != 0) & (tile_max >= cutoff)) | ((filtered == 0) & (tile_max + noise_max >= best)):
+            x, in_row, offs = _processed_tile(row_ptr, tile, vocab_size, temp_div, row_banned_ptr, num_banned, BLOCK)
+            keep = in_row
+            if FILTER:
+                # Tokens equal to the cutoff are kept in token id order until the budget is used.
+                tie = in_row & (x == cutoff)
+                tie_order = tl.cumsum(tie.to(tl.int32), axis=0).to(tl.float32) + seen_ties
+                keep_filtered = in_row & ((x > cutoff) | (tie & (tie_order <= tie_budget)))
+                seen_ties += tl.sum(tie.to(tl.float32))
+                kept_sum += tl.sum(tl.where(keep_filtered, tl.exp(x - shift), 0.0))
+                keep = (keep_filtered & (filtered != 0)) | (in_row & (filtered == 0))
+            noised = x
+            if temp != 0.0:
+                noised = x - tl.log(-_log1p_neg_stable(_murmur3_uniform32(seed, pos, offs)))
+            noised = tl.where(keep, noised, float("-inf"))
+            value, lane = tl.max(noised, axis=0, return_indices=True)
+            idx = tile * BLOCK + lane
+            # Tiles are not all visited, and the start lane can sit in any tile, so the tie rule is explicit.
+            better = (value > best) | ((value == best) & (idx < best_idx))
+            best_idx = tl.where(better, idx, best_idx)
+            best = tl.where(better, value, best)
+
+    kept_total = total
+    if FILTER:
+        kept_total = tl.where(filtered != 0, kept_sum, total)
+
+    # ---- 3. The logprob and the rank of the token.
+    v = tl.load(row_ptr + best_idx).to(tl.float32)
+    for k_ban in range(num_banned):
+        v = tl.where(best_idx == tl.load(row_banned_ptr + k_ban), float("-inf"), v)
+    x_token = v / temp_div
+
+    count_greater = tl.zeros((), dtype=tl.int32)
+    count_equal_token = tl.zeros((), dtype=tl.int32)
+    for tile in range(0, num_tiles):
+        if tl.load(row_tile_max_ptr + tile) >= x_token:
+            x, in_row, offs = _processed_tile(row_ptr, tile, vocab_size, temp_div, row_banned_ptr, num_banned, BLOCK)
+            count_greater += tl.sum(((x > x_token) & in_row).to(tl.int32))
+            count_equal_token += tl.sum(((x == x_token) & in_row).to(tl.int32))
+    rank = count_greater + count_equal_token
+    if FILTER:
+        # At the cutoff only `tie_budget` of the equal tokens are in the distribution.
+        at_cutoff = (filtered != 0) & (x_token == cutoff)
+        rank = tl.where(at_cutoff, count_greater + tie_budget.to(tl.int32), rank)
+
+    tl.store(token_ptr + row, best_idx.to(tl.int64))
+    tl.store(logprob_ptr + row, (x_token - row_max) - tl.log(kept_total))
+    tl.store(rank_ptr + row, rank.to(tl.int64))
+
+
 def sample_and_score(
     logits: torch.Tensor,
     temperature: torch.Tensor,
@@ -276,13 +676,22 @@ def sample_and_score(
     banned_token_ids: torch.Tensor | None = None,
     num_banned: torch.Tensor | None = None,
     *,
+    top_k: torch.Tensor | None = None,
+    top_p: torch.Tensor | None = None,
+    two_pass: bool | None = None,
     programs_per_row: int | None = None,
     block_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sample one token per row from ``softmax(processed logits)`` and return its logprob and rank.
 
     The processed logits of a row are ``logits / temperature`` (unchanged at temperature 0 and 1) with ``-inf`` at
-    the banned tokens. They are never written to memory.
+    the banned tokens and, with top-k / top-p, at the tokens outside the kept set. They are never written to memory.
+
+    Kept set of top-k / top-p: order the tokens by (processed logit descending, token id ascending). Top-k keeps
+    the first ``k``. Top-p then keeps the shortest prefix of those whose probability mass is at least ``p`` times
+    the mass of the first ``k``. This is the rule of vLLM's Triton filter. The cutoff search here is a different
+    algorithm, so a row whose prefix mass is within fp32 rounding of the target can keep one token more or less
+    than vLLM does.
 
     Args:
         logits: ``[B, V]`` raw logits from the LM head, fp16, bf16 or fp32. Not modified.
@@ -293,7 +702,13 @@ def sample_and_score(
             are the stop token ids. ``None`` bans nothing.
         num_banned: ``[B]``, how many leading entries of each ``banned_token_ids`` row apply at this step (0 once
             the request is past ``min_tokens``). ``None`` applies all of them.
-        programs_per_row: programs that share one row, ``None`` for the measured default.
+        top_k: ``[B]`` int. A row with a value ``<= 0`` or ``>= V`` has no top-k. ``None`` for no top-k.
+        top_p: ``[B]`` float. A row with a value ``>= 1`` has no top-p. ``None`` for no top-p.
+        two_pass: ``False`` adds the noise to every lane in the first launch (``_sample_partial_kernel``).
+            ``True`` reads the logits once without noise (``_stats_partial_kernel``) and finishes each row in
+            ``_select_kernel``, which adds noise only in the tiles that can win. Top-k / top-p need ``True``.
+            ``None``: ``True`` with top-k / top-p, else ``False``.
+        programs_per_row: programs that share one row in the first launch, ``None`` for the measured default.
         block_size: logits per tile, a power of two, ``None`` for the measured default.
 
     Returns:
@@ -306,9 +721,16 @@ def sample_and_score(
     batch_size, vocab_size = logits.shape
     if vocab_size == 0 or vocab_size > _INT32_MAX:
         raise ValueError(f"vocab size must be in [1, 2**31), got {vocab_size}")
-    for name, value in (("temperature", temperature), ("seeds", seeds), ("positions", positions)):
+    per_row = [("temperature", temperature), ("seeds", seeds), ("positions", positions)]
+    per_row += [(name, value) for name, value in (("top_k", top_k), ("top_p", top_p)) if value is not None]
+    for name, value in per_row:
         if value.shape != (batch_size,):
             raise ValueError(f"{name} must have shape ({batch_size},), got {tuple(value.shape)}")
+    use_filter = top_k is not None or top_p is not None
+    if two_pass is None:
+        two_pass = use_filter
+    if use_filter and not two_pass:
+        raise ValueError("top_k / top_p need two_pass=True")
     if block_size is None:
         block_size = default_block_size(batch_size, logits.dtype)
     if block_size < 1 or block_size & (block_size - 1):
@@ -356,9 +778,63 @@ def sample_and_score(
 
     part_max = torch.empty((batch_size, programs_per_row), dtype=torch.float32, device=device)
     part_sum = torch.empty_like(part_max)
+    tile_max = torch.empty((batch_size, num_tiles), dtype=torch.float32, device=device)
+
+    if two_pass:
+        # A tensor that is not given is a dummy pointer; the kernel variant without FILTER does not read it.
+        k_arg = top_k.to(torch.int32).contiguous() if top_k is not None else banned_count
+        if top_p is not None:
+            p_arg = top_p.to(torch.float32).contiguous()
+        else:
+            p_arg = torch.ones(batch_size, dtype=torch.float32, device=device) if use_filter else temperature
+        if use_filter and top_k is None:
+            k_arg = torch.zeros(batch_size, dtype=torch.int32, device=device)
+        _stats_partial_kernel[(batch_size, programs_per_row)](
+            part_max,
+            part_sum,
+            tile_max,
+            logits,
+            logits.stride(0),
+            temperature,
+            banned,
+            banned_count,
+            vocab_size,
+            num_tiles,
+            tiles_per_program,
+            programs_per_row,
+            BLOCK=block_size,
+            MAX_BANNED=MAX_BANNED_TOKENS,
+        )
+        _select_kernel[(batch_size,)](
+            tokens,
+            logprobs,
+            ranks,
+            part_max,
+            part_sum,
+            tile_max,
+            logits,
+            logits.stride(0),
+            temperature,
+            seeds,
+            positions,
+            banned,
+            banned_count,
+            k_arg,
+            p_arg,
+            vocab_size,
+            num_tiles,
+            programs_per_row,
+            BLOCK=block_size,
+            MAX_BANNED=MAX_BANNED_TOKENS,
+            PADDED_PROGRAMS=triton.next_power_of_2(programs_per_row),
+            PADDED_TILES=triton.next_power_of_2(num_tiles),
+            FILTER=use_filter,
+            MAX_SWEEPS=_MAX_SEARCH_SWEEPS,
+        )
+        return tokens, logprobs.unsqueeze(-1), ranks
+
     part_best = torch.empty_like(part_max)
     part_best_idx = torch.empty((batch_size, programs_per_row), dtype=torch.int32, device=device)
-    tile_max = torch.empty((batch_size, num_tiles), dtype=torch.float32, device=device)
     _sample_partial_kernel[(batch_size, programs_per_row)](
         part_max,
         part_sum,
@@ -460,3 +936,32 @@ def gumbel_noise_reference(seeds: torch.Tensor, positions: torch.Tensor, vocab_s
     one_minus = torch.clamp(1.0 - uniform, min=5.960464477539063e-08).double()
     log1p_neg = torch.where(uniform < 0.25, torch.log1p(-uniform.double()), torch.log(one_minus))
     return -torch.log(-log1p_neg)
+
+
+def top_k_top_p_reference(
+    processed: torch.Tensor, top_k: torch.Tensor | None = None, top_p: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The kept-set rule of ``sample_and_score`` by a stable sort in fp64: ``(filtered, margin)``.
+
+    ``filtered`` is ``processed`` with ``-inf`` outside the kept set. ``margin[row]`` is the distance between the
+    top-p target and the nearest prefix mass, as a fraction of the top-k mass (``inf`` without top-p). A row with
+    a margin near fp32 rounding (about ``1e-6``) can legitimately keep one token more or less in the kernel.
+    """
+    batch_size, vocab_size = processed.shape
+    filtered = torch.full_like(processed, float("-inf"))
+    margin = torch.full((batch_size,), float("inf"), dtype=torch.float64)
+    for row in range(batch_size):
+        values, order = torch.sort(processed[row].double().cpu(), descending=True, stable=True)
+        k = int(top_k[row]) if top_k is not None else 0
+        kept = k if 0 < k < vocab_size else vocab_size
+        p = float(top_p[row]) if top_p is not None else 1.0
+        if p < 1.0:
+            prefix = torch.cumsum(torch.exp(values[:kept] - values[0]), dim=0)
+            target = p * prefix[-1]
+            kept = int(torch.searchsorted(prefix, target).item()) + 1  # the first prefix mass >= target
+            kept = min(kept, prefix.numel())
+            near = prefix[max(kept - 2, 0) : kept]
+            margin[row] = ((near - target).abs().min() / prefix[-1]).item()
+        ids = order[:kept].to(processed.device)
+        filtered[row, ids] = processed[row, ids]
+    return filtered, margin
