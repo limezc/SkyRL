@@ -314,6 +314,8 @@ skyrl_deepseek_v41 = "skyrl.backends.skyrl_train.patches.vllm.patch_deepseek_v41
 skyrl_kimi_k25_lora = "skyrl.backends.skyrl_train.patches.vllm_kimi_k25_lora:vllm_general_plugin"
 # Serves Beam with vLLM's BeamForCausalLM plus SupportsLoRA (vLLM 0.33's class has no LoRA support).
 skyrl_beam_lora = "skyrl.backends.skyrl_train.patches.vllm.patch_beam_lora:vllm_general_plugin"
+# Experimental: samples and scores with SkyRL's fused Triton kernel; no-op unless SKYRL_FUSED_SAMPLER=1.
+skyrl_fused_sampler = "skyrl.backends.skyrl_train.patches.vllm.patch_fused_sampler:vllm_general_plugin"
 
 [tool.uv]
 # Resolve only the Linux architectures covered by the CUDA wheels, plus the
