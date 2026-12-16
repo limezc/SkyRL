@@ -10,8 +10,10 @@ fp32 rounding. A vLLM bump that changes the Gumbel noise fails ``test_same_token
 helpers in ``kernels/sample_and_score.py`` then.
 
 With top-k / top-p the hard reference is the fp64 kept-set rule (``top_k_top_p_reference``). vLLM 0.33.0 follows
-the same rule, but its top-p-only kernel for batches above 64 leaves some fully peaked rows unmasked (measured:
-4 of 256 captured rollout rows), so the comparison with vLLM allows a small share of rows to differ.
+the same rule, with two measured exceptions in its top-p-only kernel for batches above 64: it leaves some fully
+peaked rows unmasked (4 of 256 captured rollout rows), and at a cutoff that falls inside a group of equal logits
+it can keep the whole group instead of the lowest token ids (32 of 256 random bf16 rows). The comparison with vLLM
+therefore skips rows with a tie at the cutoff and allows a small share of the other rows to differ.
 
 The tie, ban and layout rules are also covered on CPU in
 ``tests/backends/skyrl_train/kernels/test_sample_and_score.py``.
@@ -182,15 +184,19 @@ def test_top_k_top_p_matches_fp64_reference(block_size, programs_per_row, top_k,
         block_size=block_size, programs_per_row=programs_per_row,
     )  # fmt: skip
     filtered, margin = top_k_top_p_reference(processed_logits_reference(logits, temperature), k, p)
-    clear = (margin > 2e-5).cuda()
-    assert clear.float().mean() >= 0.5
     noised = filtered.double() + gumbel_noise_reference(seeds, positions, VOCAB).cuda()
     noised = torch.where((temperature == 0).unsqueeze(-1), filtered.double(), noised)
     picked = noised.gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
-    assert torch.all((picked >= noised.max(dim=-1).values - 1e-4)[clear])
+    assert torch.all(picked >= noised.max(dim=-1).values - 1e-4)
     ref_logprobs, ref_ranks = sampled_token_scores_reference(filtered, tokens)
+    # A wide kept set has thousands of tokens that each hold less than 2e-5 of the mass, so the top-p target is
+    # always near a prefix mass there and the fp32 kernel may keep one token more or less than the fp64 rule.
+    # Such rows get one rank and 1e-4 of logprob as tolerance; the others must match.
+    clear = (margin > 2e-5).cuda()
     assert torch.equal(ranks[clear], ref_ranks[clear])
+    assert torch.all((ranks - ref_ranks).abs() <= 1)
     torch.testing.assert_close(logprobs.double()[clear], ref_logprobs[clear], atol=5e-5, rtol=0)
+    torch.testing.assert_close(logprobs.double(), ref_logprobs, atol=1e-4, rtol=0)
 
 
 @pytest.mark.parametrize("top_k,top_p", FILTERS)
@@ -205,4 +211,10 @@ def test_top_k_top_p_agrees_with_vllm(top_k, top_p, batch):
     )
     tokens, logprobs, ranks = sample_and_score(logits, temperature, seeds, positions, top_k=k, top_p=p)
     same = (tokens == expected[0]) & (ranks == expected[2]) & ((logprobs - expected[1]).abs().squeeze(-1) < 1e-4)
+    if top_p < 1.0:
+        # Skip rows where more than one token holds the cutoff logit (see the module docstring).
+        processed = processed_logits_reference(logits, temperature)
+        filtered, _ = top_k_top_p_reference(processed, k, p)
+        cutoff = torch.where(filtered > -float("inf"), filtered, float("inf")).min(dim=-1, keepdim=True).values
+        same = same | ((processed == cutoff).sum(dim=-1) > 1)
     assert same.float().mean() >= 0.97, f"{int((~same).sum())} of {batch} rows differ from vLLM"

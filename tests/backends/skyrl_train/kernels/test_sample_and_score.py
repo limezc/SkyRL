@@ -340,6 +340,22 @@ def test_top_p_keeps_the_fewest_copies_of_a_tie(sas):
 
 
 @interpreted_only
+@pytest.mark.parametrize("block_size,programs_per_row", [(64, 4), (256, 2)])
+def test_wide_kept_sets_take_the_sweep_search(sas, scores_reference, block_size, programs_per_row):
+    """More candidates than the scratch row holds: a flat row with top-p, and top-k above the tile count."""
+    logits, seeds, positions = _inputs(4, 3000, seed=21, scale=0.5)
+    top_k = torch.tensor([0, 600, 600, 0])
+    top_p = torch.tensor([0.9, 1.0, 0.8, 0.5])
+    tokens, _, _ = _check(
+        sas, scores_reference, logits, torch.tensor([1.0, 1.0, 0.7, 1.3]), seeds, positions,
+        top_k=top_k, top_p=top_p, block_size=block_size, programs_per_row=programs_per_row,
+    )  # fmt: skip
+    processed = sas.processed_logits_reference(logits, torch.tensor([1.0, 1.0, 0.7, 1.3]))
+    kept = (sas.top_k_top_p_reference(processed, top_k, top_p)[0] > -INF).sum(dim=-1)
+    assert torch.all(kept > sas._CANDIDATE_CAPACITY)
+
+
+@interpreted_only
 def test_top_k_one_and_tiny_top_p_are_greedy(sas):
     logits, seeds, positions = _inputs(4, 500, seed=11)
     for kwargs in (dict(top_k=torch.ones(4, dtype=torch.int64)), dict(top_p=torch.full((4,), 1e-6))):
