@@ -43,7 +43,7 @@ row (``_gather_candidates``), sorts them in registers and reads the prefix off t
 say which tiles hold those logits: for top-k the tiles at or above the k-th largest tile max, for top-p the tiles
 found by walking down the sorted tile maxes (``_raise_lower_bound``). A row with more than 256 candidates (a wide
 kept set, or a large ``k``) is narrowed first: each extra read of the candidate tiles divides the range of the
-candidate values by 17 (``_narrow_to_capacity``), until the values around the end of the prefix fit the scratch
+candidate values by 5 (``_narrow_to_capacity``), until the values around the end of the prefix fit the scratch
 row. This is vLLM's rule with a different search, so a row
 whose prefix mass is within fp32 rounding of the target can keep one token more or less than vLLM. The logprob is
 under the kept set; the rank counts kept tokens only.
@@ -54,8 +54,9 @@ tokens in a row.
 
 Status: measured on one H100 against the vLLM 0.33.0 tail, with the same tokens. The one-pass layout is 2.5x
 faster at 512 to 1,024 rows. With top-p 0.95, and with top-p 0.95 plus top-k 20, the two-pass layout is 9x to 12x
-faster at 1,024 rows of captured rollout logits. ``_narrow_to_capacity`` is not measured on a GPU yet. The only
-caller in the inference path is the opt-in ``patches/vllm/patch_fused_sampler.py``.
+faster at 1,024 rows of captured rollout logits. A row that needs ``_narrow_to_capacity`` is slow: every sweep is
+one program that reads the row alone, about 300 us. Below 256 rows, a batch with such rows is 3x to 5x slower than
+the vLLM tail. The only caller in the inference path is the opt-in ``patches/vllm/patch_fused_sampler.py``.
 """
 
 from __future__ import annotations
@@ -78,11 +79,12 @@ GUMBEL_NOISE_MAX = 22.876
 # scratch row and sorted in registers. A power of two.
 _CANDIDATE_CAPACITY = 256
 # A row with more candidates than that is narrowed first: one sweep divides the range of the candidate values by
-# `_SEARCH_EDGES + 1`. A power of two.
-_SEARCH_EDGES = 16
-# Cap on the sweeps of one search. fp32 has 277 binades, and a sweep removes 4 of them (or 4 bits inside one), so
-# no row needs more than 76 sweeps. Real rows need 1 to 4.
-_MAX_SEARCH_SWEEPS = 96
+# `_SEARCH_EDGES + 1`. A power of two. Measured on H100: 4 is faster than 8, 16 and 32, because a sweep does one
+# reduction per edge and most rows need 1 to 3 sweeps at any of these values.
+_SEARCH_EDGES = 4
+# Cap on the sweeps of one search. A sweep divides the range by 5, which is 2.3 bits. fp32 has 277 binades and 24
+# bits inside one, so no row needs more than 130 sweeps. Real rows need 1 to 3.
+_MAX_SEARCH_SWEEPS = 160
 # Tile size when a filter is set. The second launch reads whole tiles around the kept tokens, so small tiles cost
 # less there (measured on H100: 2x faster than 4,096 for top-k 20 at 512 rows and above).
 _FILTER_BLOCK_SIZE = 1024
@@ -477,15 +479,19 @@ def _edge_stats(
     """One read of the candidate tiles. For every edge: the count and the mass of the candidates above it."""
     counts = tl.zeros((EDGES,), dtype=tl.int32)
     masses = tl.zeros((EDGES,), dtype=tl.float32)
+    edge_ids = tl.arange(0, EDGES)
     for tile in range(0, num_tiles):
         tile_max = tl.load(row_tile_max_ptr + tile)
         if (tile_max > lo) & (tile_max >= floor):
             x, in_row, offs = _processed_tile(row_ptr, tile, vocab_size, temp_div, banned_ptr, num_banned, BLOCK)
             candidate = in_row & (x > lo) & (x >= floor) & (x <= hi)
-            # [BLOCK, EDGES]: lane i is above edge j.
-            above = candidate[:, None] & (x[:, None] > edges[None, :])
-            counts += tl.sum(above.to(tl.int32), axis=0)
-            masses += tl.sum(tl.where(above, tl.exp(x - shift)[:, None], 0.0), axis=0)
+            weight = tl.where(candidate, tl.exp(x - shift), 0.0)
+            # One [BLOCK] reduction per edge: a [BLOCK, EDGES] broadcast holds BLOCK * EDGES values in registers.
+            for j in tl.static_range(EDGES):
+                edge = tl.sum(tl.where(edge_ids == j, edges, 0.0))
+                above = candidate & (x > edge)
+                counts += tl.where(edge_ids == j, tl.sum(above.to(tl.int32)), 0)
+                masses += tl.where(edge_ids == j, tl.sum(tl.where(above, weight, 0.0)), 0.0)
     return counts, masses
 
 
