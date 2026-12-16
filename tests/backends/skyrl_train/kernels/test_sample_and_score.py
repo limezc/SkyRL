@@ -341,18 +341,71 @@ def test_top_p_keeps_the_fewest_copies_of_a_tie(sas):
 
 @interpreted_only
 @pytest.mark.parametrize("block_size,programs_per_row", [(64, 4), (256, 2)])
-def test_wide_kept_sets_take_the_sweep_search(sas, scores_reference, block_size, programs_per_row):
-    """More candidates than the scratch row holds: a flat row with top-p, and top-k above the tile count."""
-    logits, seeds, positions = _inputs(4, 3000, seed=21, scale=0.5)
-    top_k = torch.tensor([0, 600, 600, 0])
-    top_p = torch.tensor([0.9, 1.0, 0.8, 0.5])
-    tokens, _, _ = _check(
-        sas, scores_reference, logits, torch.tensor([1.0, 1.0, 0.7, 1.3]), seeds, positions,
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_wide_kept_sets_are_narrowed(sas, scores_reference, block_size, programs_per_row, dtype):
+    """More candidates than the scratch row holds: flat rows with top-p, and top-k above the tile count.
+
+    Rows 2 and 4 have a wide top-k and a top-p cut far above its end, outside the bracket of the k-th token.
+    """
+    logits, seeds, positions = _inputs(6, 3000, dtype, seed=21, scale=0.5)
+    temperature = torch.tensor([1.0, 1.0, 0.7, 1.3, 1.0, 0.9])
+    top_k = torch.tensor([0, 600, 600, 0, 2500, 2999])
+    top_p = torch.tensor([0.9, 1.0, 0.8, 0.5, 0.3, 1.0])
+    _check(
+        sas, scores_reference, logits, temperature, seeds, positions,
         top_k=top_k, top_p=top_p, block_size=block_size, programs_per_row=programs_per_row,
     )  # fmt: skip
-    processed = sas.processed_logits_reference(logits, torch.tensor([1.0, 1.0, 0.7, 1.3]))
+    processed = sas.processed_logits_reference(logits, temperature)
     kept = (sas.top_k_top_p_reference(processed, top_k, top_p)[0] > -INF).sum(dim=-1)
     assert torch.all(kept > sas._CANDIDATE_CAPACITY)
+
+
+@interpreted_only
+def test_a_wide_tie_at_the_cutoff(sas):
+    """1,000 tokens share one logit, more than the scratch row holds, so no sort can split them.
+
+    One token has mass 0.2 and each tied token 0.0008. Top-k 301 keeps the first 300 of the tie. Top-p 0.61 needs
+    mass 0.41 from the tie: 513 copies. Top-k 301 with top-p 0.51 needs 0.51 * 0.44 - 0.2 = 0.0244: 31 copies.
+    """
+    rows = 24
+    row = torch.full((1500,), -INF)
+    row[700] = math.log(0.2)
+    tied = torch.arange(1100) + torch.arange(1100) // 3  # ids with gaps
+    tied = tied[tied != 700][:1000]
+    row[tied] = math.log(0.0008)
+    logits = row.expand(rows, 1500).contiguous()
+    g = torch.Generator().manual_seed(4)
+    seeds = torch.randint(-(2**62), 2**62, (rows,), generator=g)
+    positions = torch.randint(0, 9999, (rows,), generator=g)
+    for top_k, top_p, copies in [(301, 1.0, 300), (0, 0.61, 513), (301, 0.51, 31)]:
+        tokens, logprobs, ranks = sas.sample_and_score(
+            logits, torch.ones(rows), seeds, positions,
+            top_k=torch.full((rows,), top_k), top_p=torch.full((rows,), top_p), block_size=128, programs_per_row=4,
+        )  # fmt: skip
+        assert set(tokens.tolist()) <= set(tied[:copies].tolist()) | {700}
+        in_tie = tokens != 700
+        assert in_tie.any()
+        assert set(ranks[in_tie].tolist()) == {1 + copies}
+        expected = math.log(0.0008 / (0.2 + copies * 0.0008))
+        torch.testing.assert_close(logprobs[in_tie, 0], torch.full((int(in_tie.sum()),), expected), atol=2e-5, rtol=0)
+
+
+@interpreted_only
+def test_a_row_of_equal_logits(sas):
+    """Every token ties. Top-k keeps the first k ids; top-p keeps the fewest ids that reach the mass."""
+    rows, vocab = 50, 900
+    logits = torch.zeros(rows, vocab)
+    g = torch.Generator().manual_seed(6)
+    seeds = torch.randint(-(2**62), 2**62, (rows,), generator=g)
+    positions = torch.randint(0, 9999, (rows,), generator=g)
+    for top_k, top_p, kept in [(400, 1.0, 400), (0, 0.5, 450), (400, 0.75, 300)]:
+        tokens, logprobs, ranks = sas.sample_and_score(
+            logits, torch.ones(rows), seeds, positions,
+            top_k=torch.full((rows,), top_k), top_p=torch.full((rows,), top_p), block_size=128, programs_per_row=2,
+        )  # fmt: skip
+        assert tokens.max() < kept and tokens.unique().numel() > 10
+        assert set(ranks.tolist()) == {kept}
+        torch.testing.assert_close(logprobs[:, 0], torch.full((rows,), -math.log(kept)), atol=2e-5, rtol=0)
 
 
 @interpreted_only

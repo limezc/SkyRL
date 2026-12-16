@@ -42,8 +42,9 @@ mass reaches ``p`` times the mass of the first ``k``. The kernel copies the larg
 row (``_gather_candidates``), sorts them in registers and reads the prefix off the sorted values. The tile maxes
 say which tiles hold those logits: for top-k the tiles at or above the k-th largest tile max, for top-p the tiles
 found by walking down the sorted tile maxes (``_raise_lower_bound``). A row with more than 256 candidates (a wide
-kept set) falls back to ``_search_cutoff``, which halves the candidate values with one sweep per step; that path
-is slow, and on such rows vLLM's filter is faster. This is vLLM's rule with a different search, so a row
+kept set, or a large ``k``) is narrowed first: each extra read of the candidate tiles divides the range of the
+candidate values by 17 (``_narrow_to_capacity``), until the values around the end of the prefix fit the scratch
+row. This is vLLM's rule with a different search, so a row
 whose prefix mass is within fp32 rounding of the target can keep one token more or less than vLLM. The logprob is
 under the kept set; the rank counts kept tokens only.
 
@@ -51,9 +52,10 @@ Not supported; the caller must use the stock path: min-p, logit bias, allowed to
 structured output, speculative decoding, sampling-mask capture, fp64 noise, more than ``MAX_BANNED_TOKENS`` banned
 tokens in a row.
 
-Status: the one-pass layout is measured on one H100 (2.5x faster than the vLLM tail at 512 to 1,024 rows, same
-tokens). The two-pass layout and top-k / top-p run under Triton's CPU interpreter and compile for ``sm_90``; they
-are not run on a GPU yet. Nothing in the inference path calls this module.
+Status: measured on one H100 against the vLLM 0.33.0 tail, with the same tokens. The one-pass layout is 2.5x
+faster at 512 to 1,024 rows. With top-p 0.95, and with top-p 0.95 plus top-k 20, the two-pass layout is 9x to 12x
+faster at 1,024 rows of captured rollout logits. ``_narrow_to_capacity`` is not measured on a GPU yet. The only
+caller in the inference path is the opt-in ``patches/vllm/patch_fused_sampler.py``.
 """
 
 from __future__ import annotations
@@ -72,12 +74,15 @@ MAX_BANNED_TOKENS = 8
 # -log(-log1p(-u)) = 22.8739; the rest is margin for fp32 rounding. A lane whose logit is more than this below the
 # best noised value found so far cannot win.
 GUMBEL_NOISE_MAX = 22.876
-# Cap on the sweeps of one cutoff search. A search halves the distinct candidate values each sweep, so real rows
-# need a few sweeps; the cap only bounds the loop on adversarial data.
-_MAX_SEARCH_SWEEPS = 64
-# With top-k / top-p the cutoff is found among the few largest logits of a row. Up to this many of them are copied
-# to a scratch row and sorted in registers; a row with more candidates takes the sweep-based search. A power of two.
+# With top-k / top-p the kept set ends among the largest logits of a row. Up to this many of them are copied to a
+# scratch row and sorted in registers. A power of two.
 _CANDIDATE_CAPACITY = 256
+# A row with more candidates than that is narrowed first: one sweep divides the range of the candidate values by
+# `_SEARCH_EDGES + 1`. A power of two.
+_SEARCH_EDGES = 16
+# Cap on the sweeps of one search. fp32 has 277 binades, and a sweep removes 4 of them (or 4 bits inside one), so
+# no row needs more than 76 sweeps. Real rows need 1 to 4.
+_MAX_SEARCH_SWEEPS = 96
 # Tile size when a filter is set. The second launch reads whole tiles around the kept tokens, so small tiles cost
 # less there (measured on H100: 2x faster than 4,096 for top-k 20 at 512 rows and above).
 _FILTER_BLOCK_SIZE = 1024
@@ -353,7 +358,7 @@ def _stats_partial_kernel(
 
 
 @triton.jit
-def _bracket_sweep(
+def _mass_above(
     row_ptr,
     row_tile_max_ptr,
     num_tiles,
@@ -361,43 +366,17 @@ def _bracket_sweep(
     temp_div,
     banned_ptr,
     num_banned,
-    floor,
-    lo,
-    mid,
-    hi,
+    value,
     shift,
-    USE_MASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """One sweep for a cutoff search, over the tiles that hold candidates.
-
-    Candidates are the values ``>= floor`` in the bracket ``(lo, hi]``, so a tile is read only if its max is above
-    ``lo`` and at least ``floor``. Returns the statistic of the lanes above ``mid`` (their count, or with
-    ``USE_MASS`` their ``sum(exp(x - shift))``) and the min and max of the candidates in ``(lo, mid]`` and in
-    ``(mid, hi]``. ``mid >= lo``, so the tiles that are not read hold no lane above ``mid``.
-    """
-    stat = tl.zeros((), dtype=tl.float32)
-    low_min = tl.full((), float("inf"), tl.float32)
-    low_max = tl.full((), float("-inf"), tl.float32)
-    high_min = tl.full((), float("inf"), tl.float32)
-    high_max = tl.full((), float("-inf"), tl.float32)
+    """``sum(exp(x - shift))`` over the lanes above ``value``. Reads only the tiles whose max is above ``value``."""
+    mass = tl.zeros((), dtype=tl.float32)
     for tile in range(0, num_tiles):
-        tile_max = tl.load(row_tile_max_ptr + tile)
-        if (tile_max > lo) & (tile_max >= floor):
+        if tl.load(row_tile_max_ptr + tile) > value:
             x, in_row, offs = _processed_tile(row_ptr, tile, vocab_size, temp_div, banned_ptr, num_banned, BLOCK)
-            above = in_row & (x > mid)
-            if USE_MASS:
-                stat += tl.sum(tl.where(above, tl.exp(x - shift), 0.0))
-            else:
-                stat += tl.sum(above.to(tl.float32))
-            candidate = in_row & (x >= floor) & (x > lo) & (x <= hi)
-            low = candidate & (x <= mid)
-            high = candidate & (x > mid)
-            low_min = tl.minimum(low_min, tl.min(tl.where(low, x, float("inf"))))
-            low_max = tl.maximum(low_max, tl.max(tl.where(low, x, float("-inf"))))
-            high_min = tl.minimum(high_min, tl.min(tl.where(high, x, float("inf"))))
-            high_max = tl.maximum(high_max, tl.max(tl.where(high, x, float("-inf"))))
-    return stat, low_min, low_max, high_min, high_max
+            mass += tl.sum(tl.where(in_row & (x > value), tl.exp(x - shift), 0.0))
+    return mass
 
 
 @triton.jit
@@ -410,7 +389,6 @@ def _raise_lower_bound(
     temp_div,
     banned_ptr,
     num_banned,
-    floor,
     target,
     row_max,
     shift,
@@ -429,17 +407,14 @@ def _raise_lower_bound(
     searching = tl.zeros((), dtype=tl.int32) + 1
     while (searching != 0) and (probe_index < num_tiles):
         probe = tl.max(tl.where(tiles == probe_index, ordered, float("-inf")))
-        # Below the floor there are no candidates; a probe equal to the row max tests nothing new.
-        if (probe >= floor) & (probe < row_max):
-            stat, unused_a, unused_b, unused_c, unused_d = _bracket_sweep(
+        # A probe equal to the row max tests nothing: no lane is above it.
+        if probe < row_max:
+            mass = _mass_above(
                 row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, banned_ptr, num_banned,
-                probe, probe, probe, row_max, shift, True, BLOCK,
+                probe, shift, BLOCK,
             )  # fmt: skip
-            if stat >= target:
+            if mass >= target:
                 lo = probe
-                searching = searching - 1
-        else:
-            if probe < floor:
                 searching = searching - 1
         probe_index = probe_index * 2
     return lo
@@ -457,27 +432,66 @@ def _gather_candidates(
     num_banned,
     floor,
     lo,
+    hi,
     BLOCK: tl.constexpr,
     CAPACITY: tl.constexpr,
 ):
-    """Copy the values ``>= floor`` and ``> lo`` to the scratch row, in token id order. Returns how many there are.
+    """Copy the candidates to the scratch row, in token id order. Returns their count, min and max.
 
-    Only the first ``CAPACITY`` are stored; a larger count tells the caller that the scratch row is not complete.
+    The candidates of a bracket are the values ``x`` with ``x >= floor`` and ``lo < x <= hi``. Only the first
+    ``CAPACITY`` are stored; a larger count tells the caller that the scratch row is not complete.
     """
     count = tl.zeros((), dtype=tl.int32)
+    value_min = tl.full((), float("inf"), tl.float32)
+    value_max = tl.full((), float("-inf"), tl.float32)
     for tile in range(0, num_tiles):
         tile_max = tl.load(row_tile_max_ptr + tile)
         if (tile_max > lo) & (tile_max >= floor):
             x, in_row, offs = _processed_tile(row_ptr, tile, vocab_size, temp_div, banned_ptr, num_banned, BLOCK)
-            candidate = in_row & (x > lo) & (x >= floor)
+            candidate = in_row & (x > lo) & (x >= floor) & (x <= hi)
             slot = tl.cumsum(candidate.to(tl.int32), axis=0) - 1 + count
             tl.store(scratch_ptr + slot, x, mask=candidate & (slot < CAPACITY))
             count += tl.sum(candidate.to(tl.int32))
-    return count
+            value_min = tl.minimum(value_min, tl.min(tl.where(candidate, x, float("inf"))))
+            value_max = tl.maximum(value_max, tl.max(tl.where(candidate, x, float("-inf"))))
+    return count, value_min, value_max
 
 
 @triton.jit
-def _search_cutoff(
+def _edge_stats(
+    row_ptr,
+    row_tile_max_ptr,
+    num_tiles,
+    vocab_size,
+    temp_div,
+    banned_ptr,
+    num_banned,
+    floor,
+    lo,
+    hi,
+    edges,  # [EDGES] fp32
+    shift,
+    BLOCK: tl.constexpr,
+    EDGES: tl.constexpr,
+):
+    """One read of the candidate tiles. For every edge: the count and the mass of the candidates above it."""
+    counts = tl.zeros((EDGES,), dtype=tl.int32)
+    masses = tl.zeros((EDGES,), dtype=tl.float32)
+    for tile in range(0, num_tiles):
+        tile_max = tl.load(row_tile_max_ptr + tile)
+        if (tile_max > lo) & (tile_max >= floor):
+            x, in_row, offs = _processed_tile(row_ptr, tile, vocab_size, temp_div, banned_ptr, num_banned, BLOCK)
+            candidate = in_row & (x > lo) & (x >= floor) & (x <= hi)
+            # [BLOCK, EDGES]: lane i is above edge j.
+            above = candidate[:, None] & (x[:, None] > edges[None, :])
+            counts += tl.sum(above.to(tl.int32), axis=0)
+            masses += tl.sum(tl.where(above, tl.exp(x - shift)[:, None], 0.0), axis=0)
+    return counts, masses
+
+
+@triton.jit
+def _narrow_to_capacity(
+    scratch_ptr,
     row_ptr,
     row_tile_max_ptr,
     num_tiles,
@@ -488,70 +502,130 @@ def _search_cutoff(
     floor,
     lo,
     target,
-    row_max,
     shift,
     USE_MASS: tl.constexpr,
     BLOCK: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    EDGES: tl.constexpr,
     MAX_SWEEPS: tl.constexpr,
 ):
-    """The smallest candidate value ``v`` with ``stat(x > v) < target``, by sweeps. Candidates are ``>= floor``.
+    """Shrink a bracket around the boundary of a prefix until its candidates fit the scratch row, then copy them.
 
-    This is the path for rows with more candidates than the scratch row holds. ``stat`` is the count of the lanes
-    above ``v`` (top-k: ``target = k``) or their mass (top-p). It only grows as ``v`` falls, so the answer is a
-    boundary. The bracket ``(lo, hi]`` always holds it: ``hi`` passes the test and every candidate ``<= lo`` fails
-    it. Each sweep tests the midpoint of the candidate values still in the bracket and keeps the half that holds
-    the boundary, with the min and max of the candidates in that half. When one distinct value is left, it is the
-    answer. Each sweep reads only the tiles whose max is above ``lo``.
+    Order the tokens by logit, descending. The boundary is the place in that order where a statistic of the tokens
+    passed so far reaches ``target``: their count (top-k, ``target = k``) or, with ``USE_MASS``, their mass
+    (top-p). The bracket is the candidates ``x >= floor`` with ``lo < x <= hi``; it starts at the caller's ``floor``
+    and ``lo`` and must hold the boundary.
+
+    Most rows fit at once: one gather, no sweep. A row with more than ``CAPACITY`` candidates is narrowed. One
+    sweep (``_edge_stats``) puts ``EDGES`` evenly spaced values between the smallest and the largest candidate
+    and measures the statistic above each. The boundary is between the highest edge that still has ``target``
+    above it and the next edge; that pair is the new bracket. So one sweep divides the value range by
+    ``EDGES + 1``, and a few sweeps reach ``CAPACITY`` candidates on any row.
+
+    Returns ``(lo, hi, count, count_above, mass_above)``: the bracket, how many candidates it holds, and the count
+    and mass of the tokens above ``hi``. If ``count <= CAPACITY`` the scratch row holds the candidates. Otherwise
+    the range cannot be divided again, which means that all the candidates are equal to ``hi``.
     """
-    hi = row_max
-    # The candidate range in the bracket. stat(x > row_max) = 0 < target, so `hi = row_max` passes the test.
-    unused, value_min, value_max, unused_min, unused_max = _bracket_sweep(
-        row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, banned_ptr, num_banned,
-        floor, lo, row_max, hi, shift, USE_MASS, BLOCK,
+    count_above = tl.zeros((), dtype=tl.int32)
+    mass_above = tl.zeros((), dtype=tl.float32)
+    hi = tl.full((), float("inf"), tl.float32)
+    count, range_lo, hi = _gather_candidates(
+        scratch_ptr, row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, banned_ptr, num_banned,
+        floor, lo, hi, BLOCK, CAPACITY,
     )  # fmt: skip
+    # The edges divide [range_lo, hi]. No candidate is below range_lo: it is the smallest one at first, then `lo`.
+    step_index = (tl.arange(0, EDGES) + 1).to(tl.float32)
+    progress = tl.zeros((), dtype=tl.int32) + 1
     sweeps = tl.zeros((), dtype=tl.int32)
-    while (value_min < value_max) and (sweeps < MAX_SWEEPS):
-        mid = value_min + (value_max - value_min) * 0.5
-        # Two adjacent floats: the midpoint can round up to value_max, which would leave the upper half empty.
-        mid = tl.where(mid >= value_max, value_min, mid)
-        stat, low_min, low_max, high_min, high_max = _bracket_sweep(
+    while (count > CAPACITY) and (progress != 0) and (sweeps < MAX_SWEEPS):
+        edges = range_lo + (hi - range_lo) / (EDGES + 1) * step_index
+        # Rounding can put an edge at `hi`, where it would divide nothing. Move it to the low end.
+        edges = tl.where(edges >= hi, range_lo, edges)
+        counts, masses = _edge_stats(
             row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, banned_ptr, num_banned,
-            floor, lo, mid, hi, shift, USE_MASS, BLOCK,
+            floor, lo, hi, edges, shift, BLOCK, EDGES,
         )  # fmt: skip
-        passes = stat < target
-        hi = tl.where(passes, mid, hi)
-        lo = tl.where(passes, lo, mid)
-        value_min = tl.where(passes, low_min, high_min)
-        value_max = tl.where(passes, low_max, high_max)
+        # An edge "passes" when the tokens above it already reach the target: the boundary is above that edge.
+        if USE_MASS:
+            passes = (mass_above + masses) >= target
+        else:
+            passes = (count_above + counts).to(tl.float32) >= target
+        new_lo = tl.maximum(lo, tl.max(tl.where(passes, edges, float("-inf"))))
+        new_hi = tl.minimum(hi, tl.min(tl.where(passes, float("inf"), edges)))
+        # The statistics at the two new ends. The highest passing edge has the fewest candidates above it, and
+        # the lowest edge that does not pass has the most.
+        count_at_lo = tl.min(tl.where(passes, counts, count))
+        count_at_hi = tl.max(tl.where(passes, 0, counts))
+        mass_at_hi = tl.max(tl.where(passes, 0.0, masses))
+        progress = ((new_lo > lo) | (new_hi < hi)).to(tl.int32)
+        lo = new_lo
+        hi = new_hi
+        range_lo = tl.maximum(range_lo, lo)
+        count = count_at_lo - count_at_hi
+        count_above += count_at_hi
+        mass_above += mass_at_hi
         sweeps += 1
-    return value_max
+    if (sweeps > 0) & (count <= CAPACITY):
+        count, unused_min, unused_max = _gather_candidates(
+            scratch_ptr, row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, banned_ptr, num_banned,
+            floor, lo, hi, BLOCK, CAPACITY,
+        )  # fmt: skip
+    return lo, hi, count, count_above, mass_above
 
 
 @triton.jit
-def _class_stats(
-    row_ptr,
-    row_tile_max_ptr,
-    num_tiles,
-    vocab_size,
-    temp_div,
-    banned_ptr,
-    num_banned,
-    value,
+def _kept_prefix(
+    scratch_ptr,  # [CAPACITY] fp32, this row's scratch, filled by `_narrow_to_capacity`
+    count,
+    limit,
+    hi,
+    mass_above,
+    use_top_p,
+    p,
+    base,
     shift,
-    BLOCK: tl.constexpr,
+    CAPACITY: tl.constexpr,
 ):
-    """Count and mass of the lanes above ``value`` and the count of the lanes equal to it."""
-    count_above = tl.zeros((), dtype=tl.float32)
-    mass_above = tl.zeros((), dtype=tl.float32)
-    count_equal = tl.zeros((), dtype=tl.float32)
-    for tile in range(0, num_tiles):
-        if tl.load(row_tile_max_ptr + tile) >= value:
-            x, in_row, offs = _processed_tile(row_ptr, tile, vocab_size, temp_div, banned_ptr, num_banned, BLOCK)
-            above = in_row & (x > value)
-            count_above += tl.sum(above.to(tl.float32))
-            mass_above += tl.sum(tl.where(above, tl.exp(x - shift), 0.0))
-            count_equal += tl.sum((in_row & (x == value)).to(tl.float32))
-    return count_above, mass_above, count_equal
+    """Read the end of the kept set off one bracket. Returns ``(cutoff, tie_budget, eligible_mass, target)``.
+
+    The bracket holds ``count`` candidates, all ``<= hi``; the tokens above it have mass ``mass_above`` and are
+    all kept. In the order (logit descending, token id ascending) the first ``limit`` candidates are eligible
+    (the rest are outside the top-k). ``eligible_mass`` is ``mass_above`` plus their mass. With ``use_top_p`` the
+    kept set ends at the first eligible candidate where the running mass reaches ``target = p * base``; a
+    negative ``base`` stands for ``eligible_mass``. Without it, every eligible candidate is kept.
+
+    ``cutoff`` is the logit of the last kept token and ``tie_budget`` how many tokens equal to it are kept.
+    """
+    limit_float = limit.to(tl.float32)
+    cutoff = hi
+    tie_budget = limit_float
+    eligible_mass = mass_above
+    target = mass_above
+    if count <= CAPACITY:
+        # Sorted descending, slot i holds candidate i + 1 of the kept order.
+        slot = tl.arange(0, CAPACITY)
+        values = tl.load(scratch_ptr + slot, mask=slot < count, other=float("-inf"))
+        values = tl.sort(values, descending=True)
+        eligible = slot < limit
+        probs = tl.where(eligible, tl.exp(values - shift), 0.0)
+        eligible_mass = mass_above + tl.sum(probs)
+        target = p * tl.where(base < 0.0, eligible_mass, base)
+        kept = limit
+        if use_top_p:
+            reached = eligible & (mass_above + tl.cumsum(probs, axis=0) >= target)
+            kept = tl.minimum(tl.min(tl.where(reached, slot, CAPACITY - 1)) + 1, limit)
+        cutoff = tl.max(tl.where(slot == kept - 1, values, float("-inf")))
+        tie_budget = tl.sum(((values == cutoff) & (slot < kept)).to(tl.float32))
+    else:
+        # More than CAPACITY candidates and all of them equal to `hi`: the kept set ends inside this tie.
+        prob = tl.exp(hi - shift)
+        eligible_mass = mass_above + limit_float * prob
+        target = p * tl.where(base < 0.0, eligible_mass, base)
+        if use_top_p:
+            # The fewest copies that bring the mass to the target, and at least one.
+            copies = tl.ceil((target - mass_above) / prob)
+            tie_budget = tl.maximum(tl.minimum(copies, limit_float), 1.0)
+    return cutoff, tie_budget, eligible_mass, target
 
 
 @triton.jit
@@ -581,6 +655,7 @@ def _select_kernel(
     PADDED_TILES: tl.constexpr,
     FILTER: tl.constexpr,
     CAPACITY: tl.constexpr,
+    EDGES: tl.constexpr,
     MAX_SWEEPS: tl.constexpr,
 ):
     """Grid ``(B,)``, second launch of the two-pass layout: one program finishes one row.
@@ -590,9 +665,9 @@ def _select_kernel(
     1. With top-k / top-p (``FILTER``): find the cutoff. The kept set is a prefix of the tokens in the order
        (logit descending, token id ascending): the first ``k``, then the shortest prefix of those whose mass
        reaches ``p`` times the mass of the first ``k``. It is described by ``cutoff``, the logit of its last token,
-       and ``tie_budget``, how many tokens equal to ``cutoff`` it holds (the lowest ids). The largest logits of
-       the row are copied to a scratch row and sorted in registers; the prefix is read off the sorted values. A
-       row with more than ``CAPACITY`` candidates takes the sweep-based search instead.
+       and ``tie_budget``, how many tokens equal to ``cutoff`` it holds (the lowest ids). The logits around the
+       end of the prefix are copied to a scratch row (``_narrow_to_capacity``) and sorted in registers; the end
+       is read off the sorted values (``_kept_prefix``).
     2. Draw the token: Gumbel-max over the kept lanes. Without a filter, a tile is skipped when its max plus the
        largest possible noise is below the best noised value found so far.
     3. Count the rank from the tiles whose max reaches the token's logit.
@@ -629,80 +704,49 @@ def _select_kernel(
         p_active = p < 1.0
         if k_active | p_active:
             filtered = filtered + 1
-            ordered = tl.sort(tile_maxes, descending=True)
-            # Candidates: a set of the largest logits that is sure to hold the kept set.
-            # - Top-k: each tile max is one token, so a token below the k-th largest tile max has k tokens ahead
-            #   of it. The candidates are the values at or above that tile max (`floor`).
-            # - Top-p only: the candidates are the values above `lo`, where the mass above `lo` reaches the target.
-            floor = tl.full((), float("-inf"), tl.float32)
+            row_scratch_ptr = scratch_ptr + row * CAPACITY
+            no_floor = tl.full((), float("-inf"), tl.float32)
             lo = tl.full((), float("-inf"), tl.float32)
+            target = p * total
+            search_mass = tl.zeros((), dtype=tl.int32)
+            mass_of_top_k = tl.full((), -1.0, tl.float32)  # `_kept_prefix` reads a negative base as this mass
+            one = tl.full((), 1.0, tl.float32)
             if k_active:
+                # Each tile max is one token, so a token below the k-th largest tile max (`floor`) has k tokens
+                # ahead of it. The bracket of the k-th token starts as the values at or above `floor`.
+                ordered = tl.sort(tile_maxes, descending=True)
                 floor = tl.max(tl.where(tiles == k - 1, ordered, float("-inf")))
+                lo, hi, count, count_above, mass_above = _narrow_to_capacity(
+                    row_scratch_ptr, row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, row_banned_ptr,
+                    num_banned, floor, lo, k.to(tl.float32), shift, False, BLOCK, CAPACITY, EDGES, MAX_SWEEPS,
+                )  # fmt: skip
+                # The top-k ends `k - count_above` candidates into the bracket. Top-p, if set, cuts it at `p`
+                # times its mass; this call finds that cut too when it is inside the same bracket.
+                limit = tl.minimum(count, k - count_above)
+                cutoff, tie_budget, mass_k, target = _kept_prefix(
+                    row_scratch_ptr, count, limit, hi, mass_above, p_active, p, mass_of_top_k, shift, CAPACITY,
+                )  # fmt: skip
+                if p_active & (mass_above >= target):
+                    # The tokens above the bracket already reach the target, so the cut is among them. All of
+                    # them are inside the top-k.
+                    lo = hi
+                    search_mass = search_mass + 1
             else:
+                # Top-p only: every kept token is above `lo`.
+                ordered = tl.sort(tile_maxes, descending=True)
                 lo = _raise_lower_bound(
                     row_ptr, row_tile_max_ptr, ordered, num_tiles, vocab_size, temp_div, row_banned_ptr,
-                    num_banned, floor, p * total, row_max, shift, BLOCK, PADDED_TILES,
+                    num_banned, target, row_max, shift, BLOCK, PADDED_TILES,
                 )  # fmt: skip
-            row_scratch_ptr = scratch_ptr + row * CAPACITY
-            count = _gather_candidates(
-                row_scratch_ptr, row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, row_banned_ptr,
-                num_banned, floor, lo, BLOCK, CAPACITY,
-            )  # fmt: skip
-            if (count > 0) & (count <= CAPACITY):
-                # All candidates fit. Sorted descending, slot i holds the (i + 1)-th token of the kept order.
-                slot = tl.arange(0, CAPACITY)
-                values = tl.load(row_scratch_ptr + slot, mask=slot < count, other=float("-inf"))
-                values = tl.sort(values, descending=True)
-                probs = tl.exp(values - shift)
-                limit = count
-                if k_active:
-                    limit = tl.minimum(limit, k)
-                in_top_k = slot < limit
-                kept = limit
-                if p_active:
-                    mass_k = total
-                    if k_active:
-                        mass_k = tl.sum(tl.where(in_top_k, probs, 0.0))
-                    reached = in_top_k & (tl.cumsum(tl.where(in_top_k, probs, 0.0), axis=0) >= p * mass_k)
-                    kept = tl.minimum(tl.min(tl.where(reached, slot, CAPACITY - 1)) + 1, limit)
-                cutoff = tl.max(tl.where(slot == kept - 1, values, float("-inf")))
-                tie_budget = tl.sum(((values == cutoff) & (slot < kept)).to(tl.float32))
-            else:
-                # Too many candidates for the scratch row (a wide kept set, or k above the tile count).
-                k_float = k.to(tl.float32)
-                mass_k = total
-                if k_active:
-                    cutoff = _search_cutoff(
-                        row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, row_banned_ptr, num_banned,
-                        floor, lo, k_float, row_max, shift, False, BLOCK, MAX_SWEEPS,
-                    )  # fmt: skip
-                    count_above, mass_above, count_equal = _class_stats(
-                        row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, row_banned_ptr, num_banned,
-                        cutoff, shift, BLOCK,
-                    )  # fmt: skip
-                    tie_budget = tl.minimum(count_equal, k_float - count_above)
-                    mass_k = mass_above + tie_budget * tl.exp(cutoff - shift)
-                if p_active:
-                    # The top-p cutoff is at or above the top-k cutoff.
-                    target = p * mass_k
-                    if k_active:
-                        lo = _raise_lower_bound(
-                            row_ptr, row_tile_max_ptr, ordered, num_tiles, vocab_size, temp_div, row_banned_ptr,
-                            num_banned, cutoff, target, row_max, shift, BLOCK, PADDED_TILES,
-                        )  # fmt: skip
-                    cutoff = _search_cutoff(
-                        row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, row_banned_ptr, num_banned,
-                        cutoff, lo, target, row_max, shift, True, BLOCK, MAX_SWEEPS,
-                    )  # fmt: skip
-                    count_above, mass_above, count_equal = _class_stats(
-                        row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, row_banned_ptr, num_banned,
-                        cutoff, shift, BLOCK,
-                    )  # fmt: skip
-                    # The fewest copies of the cutoff that bring the mass to the target; mass_above < target.
-                    copies = tl.minimum(count_equal, tl.ceil((target - mass_above) / tl.exp(cutoff - shift)))
-                    if k_active:
-                        copies = tl.minimum(copies, k_float - count_above)
-                    tie_budget = tl.maximum(copies, 1.0)
+                search_mass = search_mass + 1
+            if search_mass != 0:
+                lo, hi, count, count_above, mass_above = _narrow_to_capacity(
+                    row_scratch_ptr, row_ptr, row_tile_max_ptr, num_tiles, vocab_size, temp_div, row_banned_ptr,
+                    num_banned, no_floor, lo, target, shift, True, BLOCK, CAPACITY, EDGES, MAX_SWEEPS,
+                )  # fmt: skip
+                cutoff, tie_budget, unused_mass, unused_target = _kept_prefix(
+                    row_scratch_ptr, count, count, hi, mass_above, search_mass != 0, one, target, shift, CAPACITY,
+                )  # fmt: skip
 
     # ---- 2. The draw.
     # Start from the first lane that holds the row max. It is the first token in the kept order, so it is always
@@ -938,6 +982,7 @@ def sample_and_score(
             PADDED_TILES=triton.next_power_of_2(num_tiles),
             FILTER=use_filter,
             CAPACITY=_CANDIDATE_CAPACITY,
+            EDGES=_SEARCH_EDGES,
             MAX_SWEEPS=_MAX_SEARCH_SWEEPS,
         )
         return tokens, logprobs.unsqueeze(-1), ranks

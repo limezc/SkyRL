@@ -168,7 +168,8 @@ def _filters(batch: int, top_k: int, top_p: float):
     return k, p
 
 
-FILTERS = [(0, 0.95), (20, 0.95), (20, 1.0), (1, 1.0), (200, 0.5), (0, 0.3)]
+# The last two have more candidates than the scratch row of the kernel holds, on every row.
+FILTERS = [(0, 0.95), (20, 0.95), (20, 1.0), (1, 1.0), (200, 0.5), (0, 0.3), (1000, 1.0), (5000, 0.9)]
 
 
 @pytest.mark.parametrize("block_size,programs_per_row", [(None, None), (1024, 16), (4096, 8)])
