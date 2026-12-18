@@ -63,6 +63,10 @@ KIMI_BF16_MASTERS = "eatang/Kimi-K2.5-2layer-BF16"
 # 2048), which HF, vLLM and the Megatron bridge all hash into the same way. A local override must
 # keep "Qwen3.8-Flash-Next" in its path: the qwen3.8 settings below are keyed on the model name.
 QWEN38_4LAYER = os.environ.get("SKYRL_QWEN38_4LAYER_PATH", "xguihugging/Qwen3.8-Flash-Next-4layer")
+# 4-layer slice of Qwen/Qwen4-35B-A3B (HF qwen4_moe; same layers as the Qwen3.8 slice above and the
+# same random PLE table), built by examples/train/qwen3_8_flash_next/make_slice.py. Not published yet:
+# set SKYRL_QWEN4_4LAYER_PATH to a local copy. Keep "Qwen4-" in its path (see _is_qwen4_family).
+QWEN4_4LAYER = os.environ.get("SKYRL_QWEN4_4LAYER_PATH", "Qwen4-35B-A3B-4layer")
 # 4-layer bf16 slice of moonshotai/Kimi-K3 built by examples/train/kimi_k3/make_slice.py. A local
 # override must keep "kimi-k3" in its path: the settings below are keyed on the model name.
 KIMI_K3_4LAYER = os.environ.get("SKYRL_KIMI_K3_4LAYER_PATH", "eatang/Kimi-K3-4layer")
@@ -142,7 +146,7 @@ def get_test_actor_config(model_name) -> SkyRLTrainConfig:
         transformer_config_kwargs = dict(cfg.trainer.policy.megatron_config.transformer_config_kwargs or {})
         transformer_config_kwargs["cp_comm_type"] = "allgather"
         cfg.trainer.policy.megatron_config.transformer_config_kwargs = transformer_config_kwargs
-    if "qwen3.8-flash-next" in model_name.lower():
+    if _is_qwen4_family(model_name):
         # VL checkpoint; patches/megatron/qwen4_exp bridges the language model only, and PLE
         # needs packed (thd) sequences.
         cfg.trainer.remove_microbatch_padding = True
@@ -196,13 +200,19 @@ def get_test_actor_config(model_name) -> SkyRLTrainConfig:
         or ("glm-4.7-flash" in model_name.lower())
         or ("glm-5.3-flash" in model_name.lower())
         or ("kimi-k2.5" in model_name.lower())
-        or ("qwen3.8-flash-next" in model_name.lower())
+        or _is_qwen4_family(model_name)
         or ("kimi-k3" in model_name.lower())
     )
     if is_large_moe:
         cfg.trainer.policy.inference_only_init = True
     validate_cfg(cfg)
     return cfg
+
+
+def _is_qwen4_family(model_name: str) -> bool:
+    """Qwen3.8-Flash-Next (qwen4_exp) and Qwen4 (qwen4_moe): one architecture, same settings."""
+    name = model_name.lower()
+    return "qwen3.8-flash-next" in name or "qwen4-" in name
 
 
 def _extra_env_vars_for_model(model_name: str, fp8_mode: str | None = None) -> dict[str, str] | None:
@@ -239,12 +249,12 @@ def _extra_env_vars_for_model(model_name: str, fp8_mode: str | None = None) -> d
         # 600 s health-wait default; production stages the same ceiling. This
         # is a ceiling, not a duration — warm caches boot in minutes.
         env["SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S"] = "7200"
-    if "qwen3.8-flash-next" in model_name.lower():
+    if _is_qwen4_family(model_name):
         # A cold node JIT-builds flashinfer's trtllm_mnnvl_comm (~8 min) at vLLM startup, past
         # the 600 s health-wait default. A ceiling, not a duration.
         env["SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S"] = "1800"
     # fla's TileLang GDN backend aborts on Blackwell; fall back to Triton.
-    if "qwen3.5" in model_name.lower() or "qwen3.8-flash-next" in model_name.lower():
+    if "qwen3.5" in model_name.lower() or _is_qwen4_family(model_name):
         env["FLA_TILELANG"] = os.environ.get("FLA_TILELANG", "0" if is_blackwell_or_newer() else "1")
     # Same story for GLM-5.3-Flash's KDA layers, which run fla kernels too. Only forced on
     # Blackwell so the H100 rows keep whatever fla picks by default.
@@ -328,7 +338,7 @@ def _engine_overrides_for_model(model_name: str, fp8_mode: str | None = None) ->
         # colocated with the Megatron shard. The DSA indexer in vLLM needs DeepGEMM.
         overrides["engine_init_kwargs"]["max_model_len"] = 4096
         overrides["gpu_memory_utilization"] = 0.5
-    if "qwen3.8-flash-next" in model_name.lower():
+    if _is_qwen4_family(model_name):
         # 262k default context; the slice is ~11B params (4 x 512-expert MoE layers, the embedding
         # and LM head), colocated with the Megatron shard.
         overrides["engine_init_kwargs"]["max_model_len"] = 4096
@@ -957,6 +967,56 @@ async def construct_training_input_from_generator_output(generator_output, token
             id="qwen3.5-35b-a3b_b200_tp1_ep8_mxfp8",
             marks=pytest.mark.b200,
         ),
+        # Qwen4 (qwen4_moe) on B200, BF16. The 4-layer slice uses the Qwen3.8 slice's mesh; the full
+        # 40-layer model runs EP=8 (PLE table row-sharded over 8 ranks) next to a TP=4 vLLM engine.
+        pytest.param(
+            1,
+            1,
+            1,
+            4,
+            1,
+            4,
+            4,
+            QWEN4_4LAYER,
+            3e-1,
+            1e-1,
+            None,
+            None,
+            id="qwen4-35b-a3b-4layer_b200_ep4",
+            marks=pytest.mark.b200,
+        ),
+        pytest.param(
+            2,
+            1,
+            1,
+            4,
+            1,
+            4,
+            4,
+            QWEN4_4LAYER,
+            3e-1,
+            1e-1,
+            None,
+            None,
+            id="qwen4-35b-a3b-4layer_b200_tp2_ep4",
+            marks=pytest.mark.b200,
+        ),
+        pytest.param(
+            1,
+            1,
+            1,
+            8,
+            1,
+            4,
+            8,
+            os.environ.get("SKYRL_QWEN4_PATH", "Qwen/Qwen4-35B-A3B"),
+            3e-1,
+            1e-1,
+            None,
+            None,
+            id="qwen4-35b-a3b_b200_ep8",
+            marks=pytest.mark.b200,
+        ),
     ],
 )
 async def test_logprobs_matching_roundtrip(
@@ -982,7 +1042,7 @@ async def test_logprobs_matching_roundtrip(
         bool(fp8_mode)
         or "kimi-k2.5" in model_name.lower()
         or "kimi-k3" in model_name.lower()
-        or "qwen3.8-flash-next" in model_name.lower()
+        or _is_qwen4_family(model_name)
         or _is_beam(model_name)
     )
     if _is_beam(model_name):
