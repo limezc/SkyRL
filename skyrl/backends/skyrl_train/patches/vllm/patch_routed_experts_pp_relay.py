@@ -17,6 +17,13 @@ Install points:
   * :func:`apply_pp_relay_worker_patch` in every worker process, before the model runner creates
     the AuxOutput connector (``new_inference_worker_wrap`` imports it at module import time).
 
+The relay sends over the NCCL PP transport. vLLM 0.35 adds a copy-engine PP transport and picks it
+by default when every PP rank's GPUs are directly connected (``VLLM_PP_TRANSPORT=auto``, e.g. on
+NVLink nodes). That transport receives into the stage's declared intermediate tensors and rejects
+the undeclared ``"routed_experts"`` key, so the relay sets ``VLLM_PP_TRANSPORT=nccl`` in every vLLM
+process when it is active (:func:`_use_nccl_pp_transport`). The NCCL path checks the received keys
+too, after its postprocessing; :func:`_install_receive` takes the routes out before that check.
+
 Remove once the pinned vLLM includes the upstream relay.
 """
 
@@ -33,6 +40,28 @@ PP_ROUTED_EXPERTS_KEY = "routed_experts"
 PP_RELAY_ENV = "SKYRL_R3_PP_RELAY"
 _CONFIG_PATCHED = False
 _WORKER_PATCHED = False
+PP_TRANSPORT_ENV = "VLLM_PP_TRANSPORT"
+
+
+def _use_nccl_pp_transport() -> None:
+    """Make this process send PP intermediate tensors over NCCL when the relay is active.
+
+    vLLM reads ``VLLM_PP_TRANSPORT`` when a worker loads its model, after general plugins and the
+    worker extension module are imported, so setting it here is early enough.
+    """
+    import os
+
+    if os.environ.get(PP_RELAY_ENV) != "1":
+        return
+    current = os.environ.get(PP_TRANSPORT_ENV)
+    if current == "nccl":
+        return
+    if current not in (None, "auto"):
+        logger.warning(
+            f"{PP_TRANSPORT_ENV}={current} does not carry the R3 routed-experts relay; using nccl "
+            "(the copy-engine transport rejects the undeclared routed_experts tensor)"
+        )
+    os.environ[PP_TRANSPORT_ENV] = "nccl"
 
 
 def _relay_status() -> str:
@@ -103,6 +132,7 @@ def vllm_general_plugin() -> None:
     import os
 
     if os.environ.get(PP_RELAY_ENV) == "1":
+        _use_nccl_pp_transport()
         apply_pp_relay_config_patch()
 
 
@@ -196,7 +226,9 @@ def _patch_capturer() -> None:
 
 def _patch_connector() -> None:
     """Only TP rank 0 of the last PP stage owns the AuxOutput data plane (store, host buffer).
-    Earlier stages never produce output; drop the store they would otherwise keep."""
+    Earlier stages never produce output, so they keep neither: up to vLLM 0.33 the store is
+    created in ``__init__`` and dropped there; from 0.35 it is created in
+    ``initialize_output_storage``, which earlier stages skip."""
     import vllm.distributed.parallel_state as parallel_state
     from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
 
@@ -211,6 +243,21 @@ def _patch_connector() -> None:
 
     AuxOutputWorkerConnector.__init__ = __init__
 
+    # vLLM 0.35 creates the store and the host buffer later, in ``initialize_output_storage``, so
+    # ``__init__`` leaves both None and the wrapper above has nothing to drop. An earlier stage
+    # that kept them would run ``begin_step``'s per-request bookkeeping without ever emitting
+    # ("auxiliary output Scheduler emit cursor moved ahead").
+    original_init_storage = getattr(AuxOutputWorkerConnector, "initialize_output_storage", None)
+    if original_init_storage is not None:
+
+        @functools.wraps(original_init_storage)
+        def initialize_output_storage(self, *args, **kwargs):
+            if not parallel_state.get_pp_group().is_last_rank:
+                return None
+            return original_init_storage(self, *args, **kwargs)
+
+        AuxOutputWorkerConnector.initialize_output_storage = initialize_output_storage
+
 
 def _install_receive(intermediate_tensors: Any, capturer: Any, num_tokens: int) -> None:
     """Load the relayed routes on the stream that runs the forward pass, without forcing the
@@ -218,7 +265,8 @@ def _install_receive(intermediate_tensors: Any, capturer: Any, num_tokens: int) 
 
     For an ``AsyncIntermediateTensors`` whose receive is still in flight, the load is appended to
     its ``_comm_postprocess``: it runs at the first ``.tensors`` access in the model runner (after
-    the receive handles are waited and the TP all-gather is done), before the forward pass. The
+    the receive handles are waited and the TP all-gather is done, and before vLLM 0.35's check of
+    the received keys), before the forward pass. The
     dict is read with ``object.__getattribute__`` because ``.tensors`` would re-enter the wait.
     """
 
@@ -242,7 +290,18 @@ def _install_receive(intermediate_tensors: Any, capturer: Any, num_tokens: int) 
     if postprocess is None:
         postprocess = []
         object.__setattr__(intermediate_tensors, "_comm_postprocess", postprocess)
-    postprocess.append(lambda: load(get(intermediate_tensors, "tensors")))
+    # vLLM 0.35 ends the receive postprocessing with ``check_intermediate_tensors``, which rejects
+    # any key the receiving stage did not declare. Take the routes out before that check runs
+    # (and after the TP all-gather steps that precede it).
+    index = next(
+        (
+            i
+            for i, step in enumerate(postprocess)
+            if getattr(getattr(step, "func", None), "__name__", "") == "check_intermediate_tensors"
+        ),
+        len(postprocess),
+    )
+    postprocess.insert(index, lambda: load(get(intermediate_tensors, "tensors")))
 
 
 def _patch_model_runner() -> None:
@@ -278,6 +337,7 @@ def apply_pp_relay_worker_patch() -> bool:
     global _WORKER_PATCHED
     if _WORKER_PATCHED or _relay_status() != "patchable":
         return False
+    _use_nccl_pp_transport()
     _patch_capturer()
     _patch_connector()
     _patch_model_runner()

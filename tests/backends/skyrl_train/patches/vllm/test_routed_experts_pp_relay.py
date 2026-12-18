@@ -4,6 +4,7 @@ Two capturers stand in for two PP stages: stage 0 captures its layers and sends 
 installs it and captures the rest, and the last stage must then hold every layer.
 """
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -156,6 +157,35 @@ def test_receive_defers_to_comm_postprocess_and_pops_key(relay, make_capturer):
         relay._install_receive(IntermediateTensors({"hidden_states": torch.zeros(4, 2)}), stage1, num_tokens=4)
 
 
+def test_receive_takes_the_routes_out_before_vllm_checks_the_received_keys(relay, make_capturer):
+    """vLLM 0.35's NCCL receive ends with ``check_intermediate_tensors`` against the declared keys."""
+    import functools
+
+    from vllm.distributed.pp_transport import check_intermediate_tensors, row_specs
+    from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
+
+    stage1 = make_capturer(1, 2)
+    routes = _routes(4, 2)[:, : stage1.start_layer].contiguous()
+    events = []
+    tensors = {"hidden_states": torch.zeros(4, 2), "routed_experts": torch.full((2, 7), -1, dtype=torch.int32)}
+    declared = row_specs({"hidden_states": torch.zeros(4, 2)})
+
+    class Handle:
+        def wait(self):
+            events.append("wait")
+
+    def all_gather():
+        events.append("gather")
+        tensors["routed_experts"] = routes.clone()
+
+    check = functools.partial(check_intermediate_tensors, tensors, declared)
+    pending = AsyncIntermediateTensors(tensors, comm_handles=[Handle()], comm_postprocess=[all_gather, check])
+    relay._install_receive(pending, stage1, num_tokens=4)
+    assert list(pending.tensors) == ["hidden_states"]  # the check passed: the routes were gone by then
+    assert events == ["wait", "gather"]
+    torch.testing.assert_close(stage1.device_buffer[:4, : stage1.start_layer], routes, rtol=0, atol=0)
+
+
 def _fake_vllm_config(pp_size=2, dcp_size=1):
     return SimpleNamespace(
         aux_output_config=SimpleNamespace(enabled=True),
@@ -222,3 +252,25 @@ def test_general_plugin_installs_config_patch_in_a_fresh_vllm_process(relay, env
         env[relay.PP_RELAY_ENV] = env_value
     out = subprocess.run([sys.executable, "-c", _PLUGIN_PROBE], env=env, capture_output=True, text=True, timeout=300)
     assert expected in out.stdout, out.stdout + out.stderr
+
+
+@pytest.mark.parametrize(
+    "relay_env, transport, expected",
+    [
+        ("1", None, "nccl"),
+        ("1", "auto", "nccl"),
+        ("1", "copy_engine", "nccl"),
+        ("1", "nccl", "nccl"),
+        (None, None, None),
+        (None, "copy_engine", "copy_engine"),
+    ],
+)
+def test_active_relay_selects_the_nccl_pp_transport(relay, monkeypatch, relay_env, transport, expected):
+    """vLLM 0.35's copy-engine PP transport rejects the undeclared routed_experts tensor."""
+    for name, value in ((relay.PP_RELAY_ENV, relay_env), (relay.PP_TRANSPORT_ENV, transport)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    relay._use_nccl_pp_transport()
+    assert os.environ.get(relay.PP_TRANSPORT_ENV) == expected
