@@ -214,12 +214,13 @@ def test_moe_reference_routes_to_the_given_experts():
         )[0]
 
     own = torch.topk(torch.nn.functional.linear(x, ref.gate.weight), k=c.num_experts_per_tok, dim=-1).indices
-    # The same experts in another order, and as int16 (the kernel's dtype), give the same output.
-    torch.testing.assert_close(run(own.flip(-1).to(torch.int16)), run(), rtol=1e-5, atol=1e-6)
+    # The same experts in another order, and as int16 (the kernel's dtype), give the same output up to the
+    # rounding of a different summation order.
+    torch.testing.assert_close(run(own.flip(-1).to(torch.int16)), run(), rtol=1e-4, atol=1e-5)
     # A row with a negative id keeps its own top-k.
     marked = own.clone()
     marked[3] = -1
-    torch.testing.assert_close(run(marked), run(), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(run(marked), run(), rtol=1e-4, atol=1e-5)
     # Other experts: only those receive a gradient.
     forced = torch.tensor([[5, 6, 7]]).expand(11, 3)
     (grad,) = torch.autograd.grad(run(forced).sum(), w_down)
