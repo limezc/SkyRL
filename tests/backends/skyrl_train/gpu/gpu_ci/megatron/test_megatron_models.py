@@ -67,6 +67,9 @@ QWEN38_4LAYER = os.environ.get("SKYRL_QWEN38_4LAYER_PATH", "xguihugging/Qwen3.8-
 # same random PLE table), built by examples/train/qwen3_8_flash_next/make_slice.py. Not published yet:
 # set SKYRL_QWEN4_4LAYER_PATH to a local copy. Keep "Qwen4-" in its path (see _is_qwen4_family).
 QWEN4_4LAYER = os.environ.get("SKYRL_QWEN4_4LAYER_PATH", "Qwen4-35B-A3B-4layer")
+NEEDS_QWEN4_SLICE = pytest.mark.skipif(
+    not os.path.isdir(QWEN4_4LAYER), reason="set SKYRL_QWEN4_4LAYER_PATH to a local Qwen4-35B-A3B slice"
+)
 # 4-layer bf16 slice of moonshotai/Kimi-K3 built by examples/train/kimi_k3/make_slice.py. A local
 # override must keep "kimi-k3" in its path: the settings below are keyed on the model name.
 KIMI_K3_4LAYER = os.environ.get("SKYRL_KIMI_K3_4LAYER_PATH", "eatang/Kimi-K3-4layer")
@@ -983,7 +986,7 @@ async def construct_training_input_from_generator_output(generator_output, token
             None,
             None,
             id="qwen4-35b-a3b-4layer_b200_ep4",
-            marks=pytest.mark.b200,
+            marks=[pytest.mark.b200, NEEDS_QWEN4_SLICE],
         ),
         pytest.param(
             2,
@@ -999,7 +1002,7 @@ async def construct_training_input_from_generator_output(generator_output, token
             None,
             None,
             id="qwen4-35b-a3b-4layer_b200_tp2_ep4",
-            marks=pytest.mark.b200,
+            marks=[pytest.mark.b200, NEEDS_QWEN4_SLICE],
         ),
         pytest.param(
             1,

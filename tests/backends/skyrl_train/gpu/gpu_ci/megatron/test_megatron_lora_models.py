@@ -48,6 +48,7 @@ from tests.backends.skyrl_train.gpu.gpu_ci.megatron.megatron_tiny_models.create_
 from tests.backends.skyrl_train.gpu.gpu_ci.megatron.test_megatron_models import (
     BEAM_TINY,
     MAX_GENERATE_LENGTH,
+    NEEDS_QWEN4_SLICE,
     QWEN4_4LAYER,
     QWEN38_4LAYER,
     _engine_overrides_for_model,
@@ -296,7 +297,7 @@ async def _sync_weights(policy, client, cfg, label: str):
             False,
             "disk",
             id="qwen4-35b-a3b-4layer_b200_ep4_adapter",
-            marks=pytest.mark.b200,
+            marks=[pytest.mark.b200, NEEDS_QWEN4_SLICE],
         ),
     ],
 )
