@@ -1,5 +1,5 @@
 """vLLM LoRA support for GLM-5.3-Flash (``merge_lora=false``): the ``kv_b_proj`` adapter on MLA's
-MHA *prefill* path, a backport of vllm-project/vllm#56718 (open upstream; not in vLLM 0.35.0).
+MHA *prefill* path, a backport of vllm-project/vllm#56718 (open upstream; not in the pinned vLLM).
 
 Credit: #56718 is by @hershg. This module applies the fix through a proxy instead of new signatures.
 
@@ -10,7 +10,7 @@ TP4/TP8) is prefilled without the adapter.
 
 Applied from ``new_inference_worker_wrap`` so it lands in every worker before model init.
 
-vLLM 0.35.0 ships the rest of what this module carried for vllm-project/vllm#56327:
+The pinned vLLM ships the rest of what this module carried for vllm-project/vllm#56327:
 ``Glm5NextForConditionalGeneration.packed_modules_mapping``, ``replicated_shard_ids`` in merged
 LoRA-B loading, the ``.contiguous()`` guard in ``lora_shrink``, and the ``kv_b_proj`` adapter on
 the absorbed decode path (``MLAKVBProjWithLoRA``).

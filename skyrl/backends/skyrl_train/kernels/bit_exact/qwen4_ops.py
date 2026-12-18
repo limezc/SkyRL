@@ -1,7 +1,7 @@
 """Qwen4 (``qwen4_moe``) trainer ops whose forward bits are vLLM's under ``VLLM_BATCH_INVARIANT=1``.
 
 Each op runs the kernels the rollout engine runs for one packed prefill, and differentiates a PyTorch
-reference of the same math. The kernels need vLLM v0.36.0rc0 with the patch in
+reference of the same math. The kernels need the pinned vLLM with the patch in
 ``patches/vllm/qwen4_bit_exact/`` and an SM100 GPU. The ``*_reference`` functions run anywhere.
 
 All ops take packed tokens: activations are ``[T, ...]`` and ``cu_seqlens`` (``[num_seqs + 1]``) holds the

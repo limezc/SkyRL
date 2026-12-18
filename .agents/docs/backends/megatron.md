@@ -103,7 +103,7 @@ comes from a PyTorch reference of the same math. No model uses them yet.
 - `qwen4_ops.py`: Qwen4 (`qwen4_moe`) ops on packed tokens: `hc_mix_op`, `hc_combine_op`,
   `hc_combine_and_mix_op` (gated residual), `ple_op`, `gdn_op`, `qsa_op` (sparse attention on the NVFP4 KV cache
   and FP8 indexer), `moe_op`, `token_logprobs_op`, and the `*_reference` functions they differentiate. The kernels
-  need vLLM v0.36.0rc0 with `patches/vllm/qwen4_bit_exact/` applied and an SM100 GPU. Not written yet: the Megatron
+  need the pinned vLLM with `patches/vllm/qwen4_bit_exact/` applied and an SM100 GPU. Not written yet: the Megatron
   wiring and LoRA. Tests: `tests/backends/skyrl_train/kernels/test_bit_exact_qwen4_ops.py`
   (CPU, references vs the HF modules) and `gpu_ci/test_bit_exact_qwen4_ops.py` (GPU).
 - Tests: `tests/backends/skyrl_train/kernels/test_bit_exact.py` (CPU, stand-in kernels) and

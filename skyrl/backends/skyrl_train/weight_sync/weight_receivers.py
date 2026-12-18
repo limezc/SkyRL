@@ -352,7 +352,7 @@ def _build_skyrl_ipc_engine() -> type:
         """vLLM's CUDA IPC receive engine plus SkyRL receive targets."""
 
         def skyrl_open_receive_transport(self) -> None:
-            # vLLM >= 0.35 receives a packed transfer through a consumer that its
+            # Newer vLLM receives a packed transfer through a consumer that its
             # ``start_weight_update`` creates (and ``receive_weights`` asserts on).
             if self.packed and hasattr(self, "_packed_consumer"):
                 from vllm.distributed.weight_transfer.packed_tensor import (
@@ -363,7 +363,7 @@ def _build_skyrl_ipc_engine() -> type:
                 self._packed_consumer = PackedIpcConsumer(device_index, gpu_uuid)
 
         def skyrl_release_receive_buffers(self) -> None:
-            # The consumer (vLLM >= 0.35; the importer before) holds this worker's
+            # The consumer (the importer in older vLLM) holds this worker's
             # mapping of the trainer's packed IPC buffer. Closing it once per export
             # releases the producer-side refcount, so the trainer's ``ipc_collect``
             # can free the buffer.

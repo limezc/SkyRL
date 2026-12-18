@@ -19,8 +19,8 @@ _CURRENT_MODEL_RUNNER: weakref.ReferenceType[Any] | None = None
 def apply_model_runner_registry_patch() -> None:
     """Install the process-local runner recorder on every ``GPUModelRunner.load_model``.
 
-    vLLM up to 0.33 ships two runners and picks one per engine (``VllmConfig.use_v2_model_runner``,
-    the default in vLLM 0.30), so both classes are wrapped. vLLM 0.35 removed the V1 runner
+    Older vLLM ships two runners and picks one per engine (``VllmConfig.use_v2_model_runner``), so
+    both classes are wrapped when both exist. Newer vLLM has no V1 runner
     (``vllm.v1.worker.gpu_model_runner``).
     """
     global _PATCHED

@@ -1,6 +1,6 @@
 """GPU tests: the Qwen4 bit-exact ops at Qwen4-35B-A3B's layer shapes (sm_100, patched vLLM).
 
-Needs vLLM v0.36.0rc0 with ``skyrl/backends/skyrl_train/patches/vllm/qwen4_bit_exact/`` applied. Run alone, so
+Needs the pinned vLLM with ``skyrl/backends/skyrl_train/patches/vllm/qwen4_bit_exact/`` applied. Run alone, so
 that ``VLLM_BATCH_INVARIANT`` is set before vLLM is imported:
 VLLM_BATCH_INVARIANT=1 uv run --no-sync pytest tests/backends/skyrl_train/gpu/gpu_ci/test_bit_exact_qwen4_ops.py
 """

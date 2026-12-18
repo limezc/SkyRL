@@ -199,7 +199,7 @@ def _uses_lora_weight_sync(cfg: SkyRLTrainConfig) -> bool:
     return True
 
 
-# Parameters the trainer never sends, by HF model_type, as vLLM parameter-name globs. vLLM >= 0.35 keeps them
+# Parameters the trainer never sends, by HF model_type, as vLLM parameter-name globs. vLLM keeps them
 # across level-2 sleep and does not require weight updates to resend them (``sleep_preserve_parameter_names``);
 # otherwise level-2 sleep discards them and its direct reload rejects every update that leaves them out.
 FROZEN_INFERENCE_PARAMS = {

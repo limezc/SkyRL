@@ -150,8 +150,8 @@ class DeltaWeightTransferEngine(WeightTransferEngine[DeltaTransferInitInfo, Delt
             multi_thread_safetensors_max_workers=self._multi_thread_safetensors_max_workers,
         )
 
-        # MTP architectures raise on incomplete layer coverage (vLLM <= 0.33). vLLM 0.35 has no
-        # such check in load_weights: its transfer engines track completeness per update.
+        # Older vLLM has MTP architectures raise on incomplete layer coverage in load_weights. Newer
+        # vLLM has no such check there, and no ``mtp_validation`` module.
         try:
             from vllm.model_executor.model_loader.mtp_validation import (
                 disable_mtp_completeness_check,

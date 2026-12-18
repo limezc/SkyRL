@@ -317,7 +317,7 @@ skyrl_deepseek_v41 = "skyrl.backends.skyrl_train.patches.vllm.patch_deepseek_v41
 skyrl_kimi_k25_lora = "skyrl.backends.skyrl_train.patches.vllm_kimi_k25_lora:vllm_general_plugin"
 # Serves Beam with vLLM's BeamForCausalLM plus SupportsLoRA (vLLM 0.33's class has no LoRA support).
 skyrl_beam_lora = "skyrl.backends.skyrl_train.patches.vllm.patch_beam_lora:vllm_general_plugin"
-# Serves Qwen4 (qwen4_moe) with vLLM's Qwen4Exp classes: registers Qwen4MoeForCausalLM, which vLLM 0.36.0rc0 lacks.
+# Serves Qwen4 (qwen4_moe) with vLLM's Qwen4Exp classes: registers Qwen4MoeForCausalLM, which vLLM lacks.
 skyrl_qwen4_moe = "skyrl.backends.skyrl_train.patches.vllm.patch_qwen4_moe:vllm_general_plugin"
 
 [tool.uv]
@@ -355,14 +355,14 @@ override-dependencies = [
     # on Ray 2.60) lets uv move every extra to protobuf 7. Remove with grpcio-reflection.
     "protobuf==6.33.6",
     "transformer-engine[pytorch]==2.19.0; sys_platform == 'linux'",
-    # Held at 5.26.0, the first release with Qwen4 (qwen4_moe). vLLM 0.36.0rc0 allows <5.28.0.
+    # Held at 5.26.0, the first release with Qwen4 (qwen4_moe). vLLM allows <5.28.0.
     "transformers>=5.6.1,<=5.26.0; sys_platform == 'linux'",
     "megatron-core>=0.16.0; sys_platform == 'linux'",
     "ml_dtypes>=0.5.0; sys_platform == 'linux'",
     # `nixl` hard-depends on both nixl-cu12 and nixl-cu13; drop the cu12 variant
     # so it doesn't pull a second, unused CUDA runtime in alongside the cu13 one.
     "nixl-cu12; sys_platform == 'never'",
-    # vLLM 0.36.0rc0 pins flashinfer-python==0.7.6.post1, while Megatron-Bridge pins
+    # vLLM pins flashinfer-python==0.7.6.post1, while Megatron-Bridge pins
     # flashinfer-python/flashinfer-cubin==0.6.18.post1, so the flashinfer packages
     # are held here. flashinfer hard-errors when an installed cubin's version
     # differs from its own, so python, cubin and jit-cache must move together.
@@ -385,7 +385,7 @@ override-dependencies = [
     "flashinfer-jit-cache-sm121a==0.7.6.post1; sys_platform == 'linux' and platform_machine == 'aarch64'",
     "flashinfer-cubin==0.7.6.post1; sys_platform == 'linux'",
     # mamba-ssm 2.3.2.post1 pins tilelang==0.1.8 and apache-tvm-ffi<=0.1.9, while
-    # vLLM 0.36.0rc0 pins tilelang==0.1.12 and apache-tvm-ffi==0.1.11. Both are
+    # vLLM pins tilelang==0.1.12 and apache-tvm-ffi==0.1.11. Both are
     # overridden here; these two MUST be bumped together.
     #
     # FA4 requires apache-tvm-ffi>=0.1.12, newer than either package's metadata
@@ -400,16 +400,16 @@ override-dependencies = [
     # 0.1.13 is the first tilelang whose bound (`>=0.1.11,<0.1.13`) admits 0.1.12.
     "tilelang==0.1.13; sys_platform == 'linux'",
     "apache-tvm-ffi==0.1.12; sys_platform == 'linux'",
-    # vLLM 0.36.0rc0 pins nvidia-cutlass-dsl==4.8.0 and quack-kernels==0.6.5. The torch-2.14
+    # vLLM pins nvidia-cutlass-dsl==4.8.0 and quack-kernels==0.6.5. The torch-2.14
     # combined FA4 `flash-attn` wheels pin the same versions; held here so the two can
     # never drift apart (the torch-2.13 combined wheels pinned quack-kernels 0.6.4).
     "nvidia-cutlass-dsl[cu13]==4.8.0; sys_platform == 'linux'",
     "quack-kernels[cu13]==0.6.5; sys_platform == 'linux'",
-    # vLLM 0.36.0rc0 pins torch==2.14.0. Held here so megatron-bridge / mamba-ssm metadata cannot
+    # vLLM pins torch==2.14.0. Held here so megatron-bridge / mamba-ssm metadata cannot
     # pull a different torch under the CUDA extension wheels, which are built for exactly 2.14.0.
     "torch==2.14.0; sys_platform == 'linux'",
     # torchvision is NOT stable-ABI (unlike vLLM), and each release hard-pins one
-    # torch: 0.29.0 wants torch 2.14.0, 0.28.0 wants 2.13.0. vLLM 0.36.0rc0 pins 0.29.2, which the
+    # torch: 0.29.0 wants torch 2.14.0, 0.28.0 wants 2.13.0. vLLM pins 0.29.2, which the
     # cu130 index does not carry (it stops at 0.29.1), so 0.29.0 stays.
     "torchvision==0.29.0; sys_platform == 'linux'",
 ]
@@ -566,8 +566,8 @@ megatron-bridge = {git = "https://github.com/NVIDIA-NeMo/Megatron-Bridge", rev =
 # 52eccef3 is the last megatron-bridge rev before NVIDIA-NeMo/Megatron-Bridge#6733, which removes
 # the Qwen3.5 provider path that SkyRL's Qwen3.5 bridges use. That README says what a later rev needs.
 megatron-core = {git = "https://github.com/NVIDIA/Megatron-LM", rev = "73c11cf61773a94581dfdf74d4a0f511c48e2b4b", marker = "sys_platform == 'linux'"}
-# vLLM v0.36.0rc0 (86057816a9): a release candidate, not on PyPI. It has the Qwen4 MoE model with the NVFP4 KV cache
-# and the batch-invariant GDN layer, which 0.35.0 lacks. Move to the PyPI release when 0.36.0 ships.
+# The pinned vLLM (86057816a9) is a release candidate, not on PyPI. It has the Qwen4 MoE model with the NVFP4 KV cache
+# and the batch-invariant GDN layer, which the latest PyPI release lacks. Move to the next PyPI release when it ships.
 vllm = [
     { url = "https://wheels.vllm.ai/86057816a993ee69884bd171e6dc5def9497b5ac/vllm-0.36.0rc0-cp311-abi3-manylinux_2_28_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
     { url = "https://wheels.vllm.ai/86057816a993ee69884bd171e6dc5def9497b5ac/vllm-0.36.0rc0-cp311-abi3-manylinux_2_28_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" }

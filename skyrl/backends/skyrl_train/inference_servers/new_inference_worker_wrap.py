@@ -384,8 +384,8 @@ class NewInferenceWorkerWrap:
         overwrites every parameter on wake. ``offload_weights=True`` offloads them to
         CPU instead: a LoRA adapter sync does not send the base model again, so the
         wake must restore it. ``offload_kv`` controls whether the KV cache is
-        offloaded to CPU (preserved for frozen in-flight requests) or discarded. vLLM
-        0.35's extensible KV cache lives outside the allocator pool: it is released
+        offloaded to CPU (preserved for frozen in-flight requests) or discarded. vLLM's
+        extensible KV cache lives outside the allocator pool: it is released
         here when the KV is discarded, and stays on the GPU with ``offload_kv``. Model
         buffers live in the weights pool but are not sent by the broadcast (e.g.
         non-persistent rotary ``inv_freq``), so save them here and restore on
@@ -421,7 +421,7 @@ class NewInferenceWorkerWrap:
         if offload_weights:
             offload_tags += ("weights",)
         get_mem_allocator_instance().sleep(offload_tags=offload_tags)
-        # vLLM >= 0.35 keeps an extensible KV cache outside the allocator pool, which
+        # vLLM keeps its extensible KV cache outside the allocator pool, which
         # GPUWorker.sleep releases separately. Release it too when the KV is discarded.
         # With offload_kv it has no CPU-offload path, so it stays resident (and intact)
         # for the frozen in-flight requests.
@@ -469,7 +469,7 @@ class NewInferenceWorkerWrap:
             normalize_fp8_kv_scales_after_wake(self.model_runner)
 
     def _skyrl_preserved_parameters(self) -> dict:
-        """The model's parameters that match vLLM's ``sleep_preserve_parameter_names`` (0.35+)."""
+        """The model's parameters that match vLLM's ``sleep_preserve_parameter_names``."""
         import fnmatch
 
         patterns = list(getattr(getattr(self, "model_config", None), "sleep_preserve_parameter_names", None) or ())

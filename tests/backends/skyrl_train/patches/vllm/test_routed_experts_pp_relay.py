@@ -158,7 +158,7 @@ def test_receive_defers_to_comm_postprocess_and_pops_key(relay, make_capturer):
 
 
 def test_send_check_accepts_the_routes_and_still_rejects_other_undeclared_keys(relay, monkeypatch):
-    """vLLM 0.36.0rc0's NCCL send checks the outgoing keys against the next stage's declared keys."""
+    """vLLM's NCCL send checks the outgoing keys against the next stage's declared keys."""
     import vllm.distributed.parallel_state as ps
     from vllm.distributed.pp_transport import (
         NcclTransport,
@@ -264,7 +264,7 @@ def test_general_plugin_installs_config_patch_in_a_fresh_vllm_process(relay, env
     ],
 )
 def test_active_relay_selects_the_nccl_pp_transport(relay, monkeypatch, relay_env, transport, expected):
-    """vLLM 0.35's copy-engine PP transport rejects the undeclared routed_experts tensor."""
+    """vLLM's copy-engine PP transport rejects the undeclared routed_experts tensor."""
     for name, value in ((relay.PP_RELAY_ENV, relay_env), (relay.PP_TRANSPORT_ENV, transport)):
         if value is None:
             monkeypatch.delenv(name, raising=False)
