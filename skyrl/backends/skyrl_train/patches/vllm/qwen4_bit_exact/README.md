@@ -83,6 +83,21 @@ not mirror it.
   (Apache-2.0). That branch reports `0 / 682,536` rollout/trainer logprob bit mismatches on 8x GB200.
 - The branch's base is not a public vLLM revision, so the changes are ported to the pinned
   `v0.36.0rc0` (`86057816a9`). The port is one commit on that tag.
+- One change on top of the port: the GDN chunk buffer pool has one buffer per request slot
+  (`max_num_seqs`). See "Concurrency".
+
+## Concurrency
+
+The chunk-form GDN decode keeps one buffer per request in a pool, and its allocator never releases a
+buffer. The source sizes the pool at 128. An engine that has used more than 128 request slots then
+takes the buffer of a live request, and that request's decode output is wrong (garbage tokens,
+non-finite logprobs). Measured on the full model, one engine, 256 concurrent requests: about
+106,000 to 120,000 mismatching tokens per run with the pool of 128, and 0 with a pool of 512.
+
+This patch sizes the pool from `max_num_seqs`. A buffer costs about 80 MB over the 30 GDN layers,
+taken from the KV cache budget (about 40 GiB at `max_num_seqs=512`). Set `max_num_seqs` to the
+number of concurrent requests that the engine must serve. `VLLM_BI_GDN_CHUNK_POOL_SIZE` can raise
+the pool size, not lower it.
 
 ## Contents
 

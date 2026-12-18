@@ -760,7 +760,7 @@ index 2813f71..d94a47e 100644
              return self._run_post_gemm2_hook(routed_output)
          return routed_output
 diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
-index 9e4bd8c..60b3f0d 100644
+index 9e4bd8c..49a748e 100644
 --- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 +++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 @@ -1131,7 +1131,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
@@ -798,7 +798,7 @@ index 9e4bd8c..60b3f0d 100644
              )
          if self.use_replayssm and (
              reason := self._replayssm_unsupported_reason(vllm_config, self.beta_scale)
-@@ -1158,6 +1170,27 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+@@ -1158,6 +1170,31 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
          # Triton plans each decode step in one layer per cache group.
          self._plans_replayssm_decode = True
  
@@ -807,9 +807,13 @@ index 9e4bd8c..60b3f0d 100644
 +            and current_platform.is_device_capability_family(100)
 +            and os.environ.get("VLLM_DISABLE_BI_CHUNK_GDN", "0") != "1"
 +        )
-+        self._bi_chunk_pool_size = min(
-+            max(vllm_config.scheduler_config.max_num_seqs, 128),
-+            int(os.environ.get("VLLM_BI_GDN_CHUNK_POOL_SIZE", "128")),
++        # One chunk buffer per request slot. The model runner numbers requests in
++        # [0, max_num_seqs), and the allocator in gdn_bi_chunk_cuda.py never
++        # releases a buffer: with fewer buffers than request slots it takes the
++        # buffer of a live request, whose decode output is then wrong.
++        self._bi_chunk_pool_size = max(
++            vllm_config.scheduler_config.max_num_seqs,
++            int(os.environ.get("VLLM_BI_GDN_CHUNK_POOL_SIZE", "0")),
 +        )
 +        self._bi_vllm_cfg_id = id(vllm_config)
 +        self._bi_chunk_layer_state = None
@@ -826,7 +830,7 @@ index 9e4bd8c..60b3f0d 100644
          compilation_config = get_current_vllm_config().compilation_config
          if prefix in compilation_config.static_forward_context:
              raise ValueError(f"Duplicate layer name: {prefix}")
-@@ -1601,6 +1634,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+@@ -1601,6 +1638,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
  
          query, key, value = torch.split(mixed_qkv, [q_dim, k_dim, v_dim], dim=-1)
  
@@ -840,7 +844,7 @@ index 9e4bd8c..60b3f0d 100644
          fused = torch.cat(
              [query.reshape(-1), key.reshape(-1), value.reshape(-1)], dim=0
          )
-@@ -2452,6 +2492,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+@@ -2452,6 +2496,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
              and attn_metadata.num_decodes == 0
              and self.conv1d.bias is None
              and self.activation in ("silu", "swish")
@@ -848,7 +852,7 @@ index 9e4bd8c..60b3f0d 100644
              and gdn_prefill_conv_supported(
                  mixed_qkv, conv_weights, conv_state, self.head_k_dim, self.head_v_dim
              )
-@@ -2570,7 +2611,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+@@ -2570,7 +2615,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
          # ReplaySSM reads q/k/v straight from the packed conv output.
          query_spec, key_spec, value_spec = (
              (None, None, None)
@@ -857,7 +861,7 @@ index 9e4bd8c..60b3f0d 100644
              else self.rearrange_mixed_qkv(mixed_qkv_spec)
          )
  
-@@ -2662,7 +2703,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+@@ -2662,7 +2707,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                          head_k_dim=self.head_k_dim,
                          head_v_dim=self.head_v_dim,
                          apply_l2norm=True,
@@ -867,7 +871,7 @@ index 9e4bd8c..60b3f0d 100644
                          beta_scale=self.beta_scale,
                      )
              (
-@@ -2685,10 +2727,77 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+@@ -2685,10 +2731,77 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
              beta_non_spec = None
  
          # 2. Recurrent attention
@@ -947,7 +951,7 @@ index 9e4bd8c..60b3f0d 100644
              assert spec_state_indices_tensor is not None
              assert spec_query_start_loc is not None
              assert mixed_qkv_spec is not None
-@@ -2770,26 +2879,65 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+@@ -2770,26 +2883,65 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                  )
                  core_attn_out_decode = out_decode.transpose(0, 1)
              else:
@@ -1033,7 +1037,7 @@ index 9e4bd8c..60b3f0d 100644
          else:
              core_attn_out_decode = None
  
-@@ -2804,7 +2952,141 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+@@ -2804,7 +2956,141 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
              prefill_has_initial_state = attn_metadata.prefill_has_initial_state
              assert prefill_state_indices is not None
              assert prefill_has_initial_state is not None
@@ -1176,7 +1180,7 @@ index 9e4bd8c..60b3f0d 100644
                  # Without spec decodes the prefill rows follow the peeled
                  # decodes contiguously, so FlashInfer writes them straight
                  # into core_attn_out. Spec batches scatter by token index.
-@@ -2902,8 +3184,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+@@ -2902,8 +3188,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                      aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
                  )
                  prefill_in_place = prefill_out is not None
@@ -1190,7 +1194,7 @@ index 9e4bd8c..60b3f0d 100644
                  scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
              if (
                  self.use_replayssm
-@@ -2923,6 +3208,42 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+@@ -2923,6 +3212,42 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                  core_attn_out_non_spec = torch.cat(
                      [core_attn_out_decode, core_attn_out_non_spec], dim=1
                  )

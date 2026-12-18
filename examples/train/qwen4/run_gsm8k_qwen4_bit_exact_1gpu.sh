@@ -9,6 +9,9 @@ set -x
 # (examples/train/qwen3_8_flash_next/make_slice.py --num-layers 4 --ple-vocab-base 2048); the 40-layer model does
 # not fit one GPU for training at TP = EP = 1.
 #
+# `max_num_seqs` sizes the engine's GDN chunk buffer pool (about 80 MB of GPU memory per request slot on the 40-layer
+# model), so it is set to the number of concurrent requests that the engine must serve.
+#
 # Needs the patched vLLM of skyrl/backends/skyrl_train/patches/vllm/qwen4_bit_exact/ (see its README) in the
 # environment that runs this script.
 #
@@ -82,6 +85,7 @@ python -m skyrl.train.entrypoints.main_base \
   generator.inference_engine.num_engines=1 \
   generator.inference_engine.tensor_parallel_size=1 \
   generator.inference_engine.gpu_memory_utilization=0.5 \
+  generator.inference_engine.max_num_seqs=128 \
   generator.inference_engine.enable_prefix_caching=false \
   generator.inference_engine.engine_init_kwargs="$ENGINE_INIT_KWARGS" \
   generator.sampling_params.max_generate_length=512 \

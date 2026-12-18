@@ -76,7 +76,7 @@ Megatron GPU tests need: `NVTE_FLASH_ATTN=0`
 ## Bit-exact trainer ops (`kernels/bit_exact/`)
 
 Ops whose forward value comes from the rollout kernel (vLLM with `VLLM_BATCH_INVARIANT=1`) and whose gradient
-comes from a PyTorch reference of the same math. No model uses them yet.
+comes from a PyTorch reference of the same math.
 
 - Qwen4 end to end: `transformer_config_kwargs.qwen4_bit_exact=true` (`patches/megatron/qwen4_exp/bit_exact.py`)
   with `fused_lm_head_logprob_backend=vllm_bit_exact`. `_validate_qwen4_bit_exact_cfg` (`skyrl/train/utils/utils.py`)
@@ -84,7 +84,9 @@ comes from a PyTorch reference of the same math. No model uses them yet.
   `VLLM_BATCH_INVARIANT=1`. The count of mismatched tokens is `policy/rollout_train_logprobs_bit_mismatches`. Losses
   that skip the old-logprob forward (for example `dppo`) do not emit it: check that
   `minibatch_rollout_logprobs_abs_diff_max` is 0, or run with `policy_loss_type=regular`. GPU results are in
-  `patches/vllm/qwen4_bit_exact/README.md`.
+  `patches/vllm/qwen4_bit_exact/README.md`. Set `generator.inference_engine.max_num_seqs` to the number of
+  concurrent requests per engine: the patched engine keeps one GDN chunk buffer (about 80 MB) per request slot, and
+  SkyRL's default of 1024 leaves little memory for the KV cache.
 - Qwen4 bit-exact with LoRA follows `lora_config.merge_lora`. Merged: `bit_exact.py` merges each adapter into its
   base weight with the arithmetic of megatron-bridge's export (`_merge_single_adapter_weight`; for GDN `in_proj` the
   fused delta in the adapter dtype, split, then added). Per request (`merge_lora=false`): each adapted projection
@@ -103,8 +105,7 @@ comes from a PyTorch reference of the same math. No model uses them yet.
 - `qwen4_ops.py`: Qwen4 (`qwen4_moe`) ops on packed tokens: `hc_mix_op`, `hc_combine_op`,
   `hc_combine_and_mix_op` (gated residual), `ple_op`, `gdn_op`, `qsa_op` (sparse attention on the NVFP4 KV cache
   and FP8 indexer), `moe_op`, `token_logprobs_op`, and the `*_reference` functions they differentiate. The kernels
-  need the pinned vLLM with `patches/vllm/qwen4_bit_exact/` applied and an SM100 GPU. Not written yet: the Megatron
-  wiring and LoRA. Tests: `tests/backends/skyrl_train/kernels/test_bit_exact_qwen4_ops.py`
+  need the pinned vLLM with `patches/vllm/qwen4_bit_exact/` applied and an SM100 GPU. Tests: `tests/backends/skyrl_train/kernels/test_bit_exact_qwen4_ops.py`
   (CPU, references vs the HF modules) and `gpu_ci/test_bit_exact_qwen4_ops.py` (GPU).
 - Tests: `tests/backends/skyrl_train/kernels/test_bit_exact.py` (CPU, stand-in kernels) and
   `tests/backends/skyrl_train/gpu/gpu_ci/test_bit_exact_linear.py` (GPU, needs `VLLM_BATCH_INVARIANT=1` and its
