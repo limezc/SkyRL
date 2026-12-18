@@ -1,4 +1,5 @@
-"""Hugging Face <-> Megatron bridge for Qwen3.8-Flash-Next (``Qwen4ExpForConditionalGeneration``).
+"""Hugging Face <-> Megatron bridge for Qwen3.8-Flash-Next (``Qwen4ExpForConditionalGeneration``) and
+Qwen4 (``Qwen4MoeForConditionalGeneration``, which transformers subclasses from it).
 
 Only the language model is bridged (``model.language_model.*`` and ``lm_head``). Not bridged:
 
@@ -149,3 +150,18 @@ class Qwen4ExpBridge(MegatronModelBridge):
                 ReplicatedMapping(f"{layer}.self_attention.indexer.{name}", f"{hf_layer}.self_attn.indexer.{name}")
             )
         return MegatronMappingRegistry(*mappings)
+
+
+@MegatronModelBridge.register_bridge(
+    source="Qwen4MoeForConditionalGeneration",
+    target=GPTModel,
+    provider=Qwen4ExpModelProvider,
+    model_type="qwen4_moe",
+)
+class Qwen4MoeBridge(Qwen4ExpBridge):
+    """Megatron Bridge for Qwen4 (``qwen4_moe``, e.g. ``Qwen/Qwen4-35B-A3B``).
+
+    transformers defines ``Qwen4Moe*`` as subclasses of ``Qwen4Exp*`` with the same modules and
+    checkpoint layout, so the Qwen4Exp mapping applies unchanged. The MTP head is not bridged here
+    either (see the module docstring).
+    """

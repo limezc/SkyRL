@@ -1,9 +1,10 @@
 """
 Run with:
-SKYRL_QWEN38_4LAYER_PATH=<slice> uv run --isolated --extra dev --extra megatron pytest -m h100 -s \
+SKYRL_QWEN38_4LAYER_PATH=<slice> [SKYRL_QWEN4_4LAYER_PATH=<slice>] uv run --isolated --extra dev --extra megatron pytest -m h100 -s \
     tests/backends/skyrl_train/gpu/gpu_ci/megatron/test_qwen38_qsa_long_context.py
 
-Qwen3.8-Flash-Next QSA sparse regime: vLLM vs Megatron logprobs on ~8K-token sequences.
+Qwen3.8-Flash-Next / Qwen4 QSA sparse regime: vLLM vs Megatron logprobs on ~8K-token sequences,
+at CP=1 and CP=4.
 
 test_megatron_models.py keeps every sequence under indexer_budget + compress_ratio - 1 = 2051
 tokens, where the QSA indexer selects every key and attention is exactly dense. Here each prompt
@@ -28,6 +29,7 @@ from skyrl.train.config import SamplingParams
 from skyrl.train.generators.skyrl_gym_generator import SkyRLGymGenerator
 from tests.backends.skyrl_train.gpu.gpu_ci.conftest import ray_init
 from tests.backends.skyrl_train.gpu.gpu_ci.megatron.test_megatron_models import (
+    QWEN4_4LAYER,
     QWEN38_4LAYER,
     _engine_overrides_for_model,
     _extra_env_vars_for_model,
@@ -46,21 +48,10 @@ from tests.backends.skyrl_train.gpu.utils import (
 PROMPT_TOKENS = int(os.environ.get("SKYRL_QWEN38_QSA_PROMPT_TOKENS", "7680"))
 GENERATE_LENGTH = 256
 MAX_MODEL_LEN = PROMPT_TOKENS + 768 + 512  # prompt + response + chat-template headroom
+_NEEDS_QWEN4_SLICE = pytest.mark.skipif(
+    not os.path.isdir(QWEN4_4LAYER), reason="set SKYRL_QWEN4_4LAYER_PATH to a local Qwen4-35B-A3B slice"
+)
 NUM_PROMPTS = int(os.environ.get("SKYRL_QWEN38_QSA_NUM_PROMPTS", "8"))  # default: two per DP rank at EP=4
-
-
-def _blackwell_with_cudnn_qsa() -> bool:
-    """Whether this node can run QSA under CP (split-K cuDNN QSA): an SM10x GPU and cudnn-frontend's
-    QSA ops. Asks NVML, so the test process creates no CUDA context next to the colocated engines."""
-    try:
-        import pynvml
-        from cudnn.ops import qsa_backward, qsa_forward  # noqa: F401
-
-        pynvml.nvmlInit()
-        major, _ = pynvml.nvmlDeviceGetCudaComputeCapability(pynvml.nvmlDeviceGetHandleByIndex(0))
-    except Exception:
-        return False
-    return major == 10
 
 
 def _long_context_input(model_name, tokenizer):
@@ -88,27 +79,20 @@ def _long_context_input(model_name, tokenizer):
 @pytest.mark.megatron_models
 @pytest.mark.h100
 @pytest.mark.parametrize(
-    "tp,cp,num_gpus,threshold",
+    "model_name,tp,cp,num_gpus,threshold",
     [
-        pytest.param(1, 1, 4, 1e-1, id="qwen3.8-flash-next-4layer_h100_ep4_qsa8k"),
+        pytest.param(QWEN38_4LAYER, 1, 1, 4, 1e-1, id="qwen3.8-flash-next-4layer_h100_ep4_qsa8k"),
         # Sequence parallelism: the indexer selects on the TP-gathered sequence.
-        pytest.param(2, 1, 4, 1e-1, id="qwen3.8-flash-next-4layer_h100_tp2_ep4_qsa8k"),
-        # Context parallelism (split-K cuDNN QSA: Blackwell only). The ep4 row above is the same
-        # configuration at CP=1.
-        pytest.param(
-            1,
-            4,
-            4,
-            1e-1,
-            id="qwen3.8-flash-next-4layer_cp4_ep4",
-            marks=pytest.mark.skipif(
-                not _blackwell_with_cudnn_qsa(), reason="CP QSA needs Blackwell and cudnn-frontend's QSA ops"
-            ),
-        ),
+        pytest.param(QWEN38_4LAYER, 2, 1, 4, 1e-1, id="qwen3.8-flash-next-4layer_h100_tp2_ep4_qsa8k"),
+        # Context parallelism: split-K cuDNN QSA on Blackwell, FlexAttention against the gathered
+        # keys elsewhere. The ep4 row above is the same configuration at CP=1.
+        pytest.param(QWEN38_4LAYER, 1, 4, 4, 1e-1, id="qwen3.8-flash-next-4layer_cp4_ep4"),
+        # Qwen4-35B-A3B (qwen4_moe) runs the same qwen4_exp layers. Its slice is not published.
+        pytest.param(QWEN4_4LAYER, 1, 1, 4, 1e-1, id="qwen4-35b-a3b-4layer_h100_ep4_qsa8k", marks=_NEEDS_QWEN4_SLICE),
+        pytest.param(QWEN4_4LAYER, 1, 4, 4, 1e-1, id="qwen4-35b-a3b-4layer_cp4_ep4", marks=_NEEDS_QWEN4_SLICE),
     ],
 )
-async def test_qwen38_qsa_long_context_logprobs(tp, cp, num_gpus, threshold, monkeypatch):
-    model_name = QWEN38_4LAYER
+async def test_qwen38_qsa_long_context_logprobs(model_name, tp, cp, num_gpus, threshold, monkeypatch):
     ep, inference_tp = num_gpus, num_gpus
     with ray_init(extra_env_vars=_extra_env_vars_for_model(model_name)):
         cfg = get_test_actor_config(model_name=model_name)
