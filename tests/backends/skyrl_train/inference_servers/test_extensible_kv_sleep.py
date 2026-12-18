@@ -48,12 +48,14 @@ def wrap(monkeypatch):
     monkeypatch.setattr(module, "normalize_fp8_kv_scales_after_wake", lambda runner: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
 
-    def make(extensible_kv):
-        runner = SimpleNamespace(model=torch.nn.Linear(1, 1))
+    def make(extensible_kv, model=None, preserve=()):
+        runner = SimpleNamespace(model=model if model is not None else torch.nn.Linear(1, 1))
         if extensible_kv is not None:
             runner.extensible_kv_cache = extensible_kv
         worker = SimpleNamespace(model_runner=runner, _skyrl_draft_model=lambda: None)
         worker._skyrl_restore_buffers = lambda model, attr: None
+        worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=list(preserve))
+        worker._skyrl_preserved_parameters = lambda: module.NewInferenceWorkerWrap._skyrl_preserved_parameters(worker)
         return worker
 
     return module.NewInferenceWorkerWrap, make, allocator
@@ -94,3 +96,38 @@ def test_runner_without_an_extensible_cache_is_unaffected(wrap):
     cls.skyrl_sleep_for_weight_sync(worker, offload_kv=False)
     cls.skyrl_wake_for_weight_sync(worker, ["kv_cache"])
     assert allocator.calls == [("sleep", ("runtime", "cudagraph")), ("wake_up", ("kv_cache",))]
+
+
+def test_preserved_parameters_survive_the_weights_discard(wrap):
+    """A parameter named by sleep_preserve_parameter_names (frozen, never resent) is restored on wake."""
+    import torch
+
+    cls, make, allocator = wrap
+    model = torch.nn.ModuleDict({"ple": torch.nn.Linear(2, 2), "other": torch.nn.Linear(2, 2)})
+    worker = make(None, model=model, preserve=["ple.*"])
+    before = {name: param.detach().clone() for name, param in model.named_parameters()}
+
+    cls.skyrl_sleep_for_weight_sync(worker, offload_kv=False)
+    with torch.no_grad():  # the allocator's discard brings every weight back zeroed
+        for param in model.parameters():
+            param.zero_()
+    cls.skyrl_wake_for_weight_sync(worker, ["weights"])
+
+    after = dict(model.named_parameters())
+    assert torch.equal(after["ple.weight"], before["ple.weight"])
+    assert torch.equal(after["ple.bias"], before["ple.bias"])
+    assert torch.count_nonzero(after["other.weight"]) == 0  # the weight sync rewrites these
+    assert worker._skyrl_saved_preserved_params == {}
+
+
+def test_offloaded_weights_need_no_preserved_copy(wrap):
+    """A LoRA sync offloads the whole weights pool to CPU, so nothing is saved separately."""
+    import torch
+
+    cls, make, allocator = wrap
+    model = torch.nn.ModuleDict({"ple": torch.nn.Linear(2, 2)})
+    worker = make(None, model=model, preserve=["ple.*"])
+
+    cls.skyrl_sleep_for_weight_sync(worker, offload_kv=True, offload_weights=True)
+    assert worker._skyrl_saved_preserved_params == {}
+    assert allocator.calls == [("sleep", ("runtime", "cudagraph", "kv_cache", "weights"))]
