@@ -378,6 +378,14 @@ def test_config_check_requires_the_nvfp4_kv_cache_and_the_bit_exact_lm_head(monk
     with pytest.raises(ValueError, match="min_tokens=0"):
         _validate_qwen4_bit_exact_cfg(cfg)
 
+    cfg = _bit_exact_cfg()
+    cfg.trainer.policy.model.lora.rank = 16
+    cfg.trainer.policy.megatron_config.lora_config.merge_lora = False
+    with pytest.raises(ValueError, match="merge_lora=true"):
+        _validate_qwen4_bit_exact_cfg(cfg)
+    cfg.trainer.policy.megatron_config.lora_config.merge_lora = True
+    _validate_qwen4_bit_exact_cfg(cfg)
+
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT=1"):
         _validate_qwen4_bit_exact_cfg(_bit_exact_cfg())
@@ -399,3 +407,173 @@ def test_min_tokens_can_be_overridden_for_vllm():
     out = get_vllm_sampling_params(params)
     assert out["min_tokens"] == 0
     assert out["temperature"] == params.temperature  # other typed keys still win over additional_kwargs
+
+
+# ------------------------------------------------------------------------------------------------
+# LoRA: the weight views merge each adapter exactly as megatron-bridge's merged weight export does.
+# ------------------------------------------------------------------------------------------------
+
+RANK, ALPHA = 4, 8
+
+
+def _adapter(out_features, in_features, seed, experts=None):
+    g = torch.Generator().manual_seed(seed)
+    shape = () if experts is None else (experts,)
+    return types.SimpleNamespace(
+        linear_in=types.SimpleNamespace(
+            weight=torch.nn.Parameter((torch.randn(*shape, RANK, in_features, generator=g) * 0.3).bfloat16())
+        ),
+        linear_out=types.SimpleNamespace(
+            weight=torch.nn.Parameter((torch.randn(*shape, out_features, RANK, generator=g) * 0.3).bfloat16())
+        ),
+        alpha=ALPHA,
+        dim=RANK,
+    )
+
+
+def _wrap(weight_or_module, seed, experts=None):
+    """A megatron-bridge ``LoRALinear`` stand-in around a base weight (or a grouped linear)."""
+    if isinstance(weight_or_module, torch.Tensor):
+        base = types.SimpleNamespace(weight=weight_or_module)
+        out_features, in_features = weight_or_module.shape
+    else:
+        base = weight_or_module
+        out_features, in_features = base.weight0.shape
+    return types.SimpleNamespace(
+        to_wrap=base, adapter=_adapter(out_features, in_features, seed, experts), _adapter_enabled=True
+    )
+
+
+@pytest.fixture
+def peft_bridge(monkeypatch):
+    """A bridge whose merge functions run as in the weight export, at TP = EP = 1 without a process group."""
+    from megatron.bridge.models.conversion import peft_bridge as module
+    from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+
+    monkeypatch.setattr(module.parallel_state, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(module.parallel_state, "get_expert_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(module, "unwrap_model", lambda m: m)
+
+    class _Bridge(MegatronModelBridge):
+        def provider_bridge(self, hf_pretrained):
+            raise NotImplementedError
+
+        def mapping_registry(self):
+            raise NotImplementedError
+
+    return _Bridge(), module
+
+
+def _export_merge(peft_bridge, cfg, hf_weights, wrapper, prefix):
+    bridge, module = peft_bridge
+    weight = module.AdapterWeight(
+        global_base_prefix=prefix,
+        adapter_key=None,
+        alpha=wrapper.adapter.alpha,
+        dim=wrapper.adapter.dim,
+        linear_in_weight=types.SimpleNamespace(weight=wrapper.adapter.linear_in.weight.detach()),
+        linear_out_weight=types.SimpleNamespace(weight=wrapper.adapter.linear_out.weight.detach()),
+    )
+    model = [types.SimpleNamespace(config=cfg)]
+    return bridge._merge_lora_adapter_weights(model, {k: v.detach().clone() for k, v in hf_weights.items()}, [weight])
+
+
+def test_lora_weight_views_equal_the_bridge_export_merge(peft_bridge):
+    c = _hf_config()
+    cfg = _megatron_config(c)
+    torch.manual_seed(0)
+
+    # GDN in_proj (fused delta in the adapter dtype, split, added) and out_proj (FP32 merge).
+    ref = hf.Qwen4ExpTextGatedDeltaNet(c, layer_idx=0).bfloat16()
+    _randomize(ref)
+    gdn = _megatron_gdn(ref, cfg)
+    gdn.in_proj = _wrap(gdn.in_proj.weight, seed=1)
+    gdn.out_proj = _wrap(gdn.out_proj.weight, seed=2)
+    qkv, z, b, a, *_, out = bit_exact.gdn_weights(gdn, cfg)
+    names = {k: f"layers.0.linear_attn.in_proj_{k}.weight" for k in ("qkv", "z", "b", "a")}
+    hf_in = {names[k]: getattr(ref, f"in_proj_{k}").weight for k in names}
+    want = _export_merge(peft_bridge, cfg, hf_in, gdn.in_proj, "decoder.layers.0.self_attention.in_proj")
+    for got, key in ((qkv, "qkv"), (z, "z"), (b, "b"), (a, "a")):
+        assert torch.equal(got, want[names[key]]), key
+        assert not torch.equal(got, hf_in[names[key]])
+    want = _export_merge(
+        peft_bridge, cfg, {"layers.0.linear_attn.out_proj.weight": ref.out_proj.weight}, gdn.out_proj, "x.out_proj"
+    )
+    assert torch.equal(out, want["layers.0.linear_attn.out_proj.weight"])
+
+    # Attention linear_qkv: the adapter's B is split like the base weight.
+    c.layer_types = ["full_attention", "linear_attention"]
+    att = hf.Qwen4ExpTextAttention(c, layer_idx=0).bfloat16()
+    _randomize(att)
+    hf_qkv = {f"layers.0.self_attn.{k}_proj.weight": getattr(att, f"{k}_proj").weight for k in "qkv"}
+    attention = types.SimpleNamespace(
+        linear_qkv=_wrap(merge_qkv_weights(cfg, att.q_proj.weight, att.k_proj.weight, att.v_proj.weight), seed=3),
+        q_layernorm=att.q_norm,
+        k_layernorm=att.k_norm,
+        linear_proj=types.SimpleNamespace(weight=att.o_proj.weight),
+        indexer=att.indexer,
+    )
+    q, k, v, *_ = bit_exact.attention_weights(attention, cfg)
+    want = _export_merge(peft_bridge, cfg, hf_qkv, attention.linear_qkv, "decoder.layers.0.self_attention.linear_qkv")
+    for got, key in ((q, "q"), (k, "k"), (v, "v")):
+        assert torch.equal(got, want[f"layers.0.self_attn.{key}_proj.weight"]), key
+
+    # Shared expert fc1: gate and up are separate HF tensors.
+    moe = hf.Qwen4ExpTextSparseMoeBlock(c).bfloat16()
+    _randomize(moe)
+    mlp = _megatron_moe(moe)
+    mlp.shared_experts.linear_fc1 = _wrap(mlp.shared_experts.linear_fc1.weight, seed=4)
+    mlp.experts.linear_fc1 = _wrap(mlp.experts.linear_fc1, seed=5)
+    mlp.experts.linear_fc2 = _wrap(mlp.experts.linear_fc2, seed=6, experts=E)
+    _, gate_up, down, shared_gate, shared_up, *_ = bit_exact.moe_weights(mlp, cfg)
+    hf_fc1 = {
+        "layers.0.mlp.shared_expert.gate_proj.weight": moe.shared_expert.gate_proj.weight,
+        "layers.0.mlp.shared_expert.up_proj.weight": moe.shared_expert.up_proj.weight,
+    }
+    want = _export_merge(peft_bridge, cfg, hf_fc1, mlp.shared_experts.linear_fc1, "x.mlp.shared_experts.linear_fc1")
+    assert torch.equal(shared_gate, want["layers.0.mlp.shared_expert.gate_proj.weight"])
+    assert torch.equal(shared_up, want["layers.0.mlp.shared_expert.up_proj.weight"])
+
+    # Routed experts: one adapter shared by all experts (fc1), and one adapter per expert (fc2).
+    bridge, _ = peft_bridge
+    for i in range(E):
+        fc1, fc2 = mlp.experts.linear_fc1.adapter, mlp.experts.linear_fc2.adapter
+        want_fc1 = bridge._merge_single_adapter_weight(
+            moe.experts.gate_up_proj[i].detach(), ALPHA, RANK, fc1.linear_in.weight, fc1.linear_out.weight
+        )
+        want_fc2 = bridge._merge_single_adapter_weight(
+            moe.experts.down_proj[i].detach(), ALPHA, RANK, fc2.linear_in.weight[i], fc2.linear_out.weight[i]
+        )
+        assert torch.equal(gate_up[i], want_fc1) and torch.equal(down[i], want_fc2), i
+
+
+def test_lora_weight_views_pass_gradients_to_the_adapter_only():
+    c = _hf_config()
+    cfg = _megatron_config(c)
+    ref = hf.Qwen4ExpTextGatedDeltaNet(c, layer_idx=0)
+    _randomize(ref)
+    gdn = _megatron_gdn(ref, cfg)
+    gdn.in_proj.weight.requires_grad_(False)
+    gdn.in_proj = _wrap(gdn.in_proj.weight, seed=1)
+    for p in (gdn.in_proj.adapter.linear_in.weight, gdn.in_proj.adapter.linear_out.weight):
+        p.data = p.data.float()
+
+    qkv, z, b, a, *_ = bit_exact.gdn_weights(gdn, cfg)
+    (qkv.sum() + z.sum() + b.sum() + a.sum()).backward()
+    adapter = gdn.in_proj.adapter
+    assert adapter.linear_in.weight.grad.abs().sum() > 0 and adapter.linear_out.weight.grad.abs().sum() > 0
+    assert gdn.in_proj.to_wrap.weight.grad is None
+
+
+def test_disabled_adapter_and_router_adapter():
+    cfg = _megatron_config(_hf_config())
+    wrapped = _wrap(torch.randn(6, 5).bfloat16(), seed=0)
+    assert not torch.equal(bit_exact._merged(wrapped), wrapped.to_wrap.weight)
+    wrapped._adapter_enabled = False
+    assert bit_exact._merged(wrapped) is wrapped.to_wrap.weight
+
+    moe = hf.Qwen4ExpTextSparseMoeBlock(_hf_config())
+    mlp = _megatron_moe(moe)
+    mlp.router = _wrap(mlp.router.weight, seed=1)
+    with pytest.raises(NotImplementedError, match="router"):
+        bit_exact.moe_weights(mlp, cfg)

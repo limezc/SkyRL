@@ -12,6 +12,10 @@ the ``[T, 1, C]`` embedding and the final mixer returns ``[T, 1, C]``.
 
 Supported: packed sequences, TP = CP = PP = EP = 1, no sequence parallelism, BF16 parameters. The MoE runs
 without Megatron's router, so there is no auxiliary load-balancing loss. The QSA indexer gets no gradient.
+
+LoRA: the layers run on merged weights. Each adapter is merged into its base weight with the arithmetic of
+megatron-bridge's weight export, so with ``merge_lora=true`` the engine receives the tensors the trainer ran.
+Adapter-only sync (``merge_lora=false``) is not bit-exact.
 """
 
 from typing import Optional, Tuple
@@ -56,6 +60,46 @@ def unpack_carry(
 # ------------------------------------------------------------------------------------------------
 
 
+def _unwrap(module):
+    """``(base module, adapter or None)`` of a module that megatron-bridge LoRA may have wrapped."""
+    adapter = getattr(module, "adapter", None)
+    if adapter is None or not hasattr(module, "to_wrap"):
+        return module, None
+    return module.to_wrap, (adapter if getattr(module, "_adapter_enabled", True) else None)
+
+
+def _lora_factors(adapter, expert: Optional[int] = None) -> Tuple[Tensor, Tensor, float]:
+    """``(A, B, scale)`` of an adapter; per-expert adapters hold ``[E, ...]`` factors."""
+    a, b = adapter.linear_in.weight, adapter.linear_out.weight
+    if a.ndim > 2 or b.ndim > 2:
+        if expert is None or a.ndim != 3 or b.ndim != 3:
+            raise NotImplementedError(
+                f"qwen4_bit_exact does not support LoRA factors of shapes {tuple(a.shape)} and {tuple(b.shape)}"
+            )
+        a, b = a[expert], b[expert]
+    return a, b, adapter.alpha / adapter.dim
+
+
+def merge_lora(base: Tensor, a: Tensor, b: Tensor, scale: float) -> Tensor:
+    """The merged weight the engine receives for one HF tensor: FP32 merge, rounded once to the base dtype.
+
+    Same arithmetic as megatron-bridge's ``_merge_single_adapter_weight``, which the merged weight sync runs on
+    the same slices, so the trainer and the engine hold identical bits. The gradient reaches ``a`` and ``b``.
+    """
+    return (base.float() + scale * (b.float() @ a.float())).to(base.dtype)
+
+
+def _merged(module, split=None):
+    """The base weight of ``module``, split into HF tensors by ``split``, with its adapter merged into each."""
+    base, adapter = _unwrap(module)
+    parts = split(base.weight, None) if split is not None else (base.weight,)
+    if adapter is not None:
+        a, b, scale = _lora_factors(adapter)
+        b_parts = split(b, b.shape[-1]) if split is not None else (b,)
+        parts = tuple(merge_lora(w, a, b_part, scale) for w, b_part in zip(parts, b_parts))
+    return parts if split is not None else parts[0]
+
+
 def hc_weights(hc) -> Tuple[Tensor, Tensor, Optional[Tensor], Tensor]:
     """``(norm, down, inject or None, up)`` of a ``Qwen4ExpGatedResidual`` (already in the HF layout)."""
     inject = hc.block_inject_weight.weight if hc.block_inject_weight is not None else None
@@ -66,16 +110,32 @@ def gdn_weights(gdn, config) -> Tuple[Tensor, ...]:
     """``(qkv, z, b, a, conv, A_log, dt_bias, norm, out)`` of a megatron-core GatedDeltaNet at TP = 1.
 
     ``in_proj`` groups its rows by key head (``split_gdn_linear_weights``); the output norm is zero-centered,
-    and the weight export adds 1 in the parameter dtype, as here.
+    and the weight export adds 1 in the parameter dtype, as here. An ``in_proj`` adapter is merged the way
+    megatron-bridge exports it: the delta of the fused tensor in the adapter dtype, split, then added.
     """
     from megatron.bridge.models.conversion.param_mapping import (
         _split_gdn_grouped_to_separate,
         split_gdn_linear_weights,
     )
 
-    qkvz, ba = split_gdn_linear_weights(config, gdn.in_proj.weight, tp_size=1)
-    qkv, z, b, a = _split_gdn_grouped_to_separate(config, qkvz, ba)
-    return (qkv, z, b, a, gdn.conv1d.weight, gdn.A_log, gdn.dt_bias, gdn.out_norm.weight + 1, gdn.out_proj.weight)
+    def split(weight, feature_dim=None):
+        qkvz, ba = split_gdn_linear_weights(config, weight, tp_size=1, feature_dim=feature_dim)
+        return _split_gdn_grouped_to_separate(config, qkvz, ba, feature_dim=feature_dim)
+
+    in_proj, adapter = _unwrap(gdn.in_proj)
+    projections = split(in_proj.weight)
+    if adapter is not None:
+        a, b, scale = _lora_factors(adapter)
+        delta = torch.zeros_like(in_proj.weight) + scale * (b @ a)
+        projections = tuple((w + d).to(w.dtype) for w, d in zip(projections, split(delta)))
+    return (
+        *projections,
+        gdn.conv1d.weight,
+        gdn.A_log,
+        gdn.dt_bias,
+        gdn.out_norm.weight + 1,
+        _merged(gdn.out_proj),
+    )
 
 
 def attention_weights(attention, config) -> Tuple[Tensor, ...]:
@@ -86,7 +146,7 @@ def attention_weights(attention, config) -> Tuple[Tensor, ...]:
     """
     from megatron.bridge.models.conversion.param_mapping import split_qkv_weights
 
-    q, k, v = split_qkv_weights(config, attention.linear_qkv.weight)
+    q, k, v = _merged(attention.linear_qkv, lambda w, dim: split_qkv_weights(config, w, feature_dim=dim))
     indexer = attention.indexer
     return (
         q,
@@ -97,29 +157,45 @@ def attention_weights(attention, config) -> Tuple[Tensor, ...]:
         attention.k_layernorm.weight,
         indexer.q_layernorm.weight,
         indexer.k_layernorm.weight,
-        attention.linear_proj.weight,
+        _merged(attention.linear_proj),
     )
 
 
 def _expert_weights(linear, num_experts: int) -> Tensor:
-    """``[E, out, in]`` from a TE grouped linear (``weight0`` .. ``weight{E-1}``)."""
-    return torch.stack([getattr(linear, f"weight{i}") for i in range(num_experts)])
+    """``[E, out, in]`` from a TE grouped linear (``weight0`` .. ``weight{E-1}``), with its adapter merged.
+
+    An adapter shared by all experts gives every expert the same delta. megatron-bridge computes it once per
+    expert from the same factors, so one product has the same bits.
+    """
+    base, adapter = _unwrap(linear)
+    weights = [getattr(base, f"weight{i}") for i in range(num_experts)]
+    if adapter is None:
+        return torch.stack(weights)
+    if adapter.linear_in.weight.ndim == 2 and adapter.linear_out.weight.ndim == 2:
+        a, b, scale = _lora_factors(adapter)
+        delta = scale * (b.float() @ a.float())
+        return torch.stack([(w.float() + delta).to(w.dtype) for w in weights])
+    return torch.stack([merge_lora(w, *_lora_factors(adapter, i)) for i, w in enumerate(weights)])
 
 
 def moe_weights(mlp, config) -> Tuple[Tensor, ...]:
     """``(router, gate_up [E, 2I, C], down [E, C, I], shared_gate, shared_up, shared_down, shared_expert_gate)``.
 
-    Megatron's ``linear_fc1`` holds ``[gate; up]`` at TP = 1, as the HF ``gate_up_proj`` does.
+    Megatron's ``linear_fc1`` holds ``[gate; up]`` at TP = 1, as the HF ``gate_up_proj`` does. The shared
+    expert's HF checkpoint stores gate and up separately, so its adapter is merged into each half.
     """
     experts, shared = mlp.experts, mlp.shared_experts
+    router, router_adapter = _unwrap(mlp.router)
+    if router_adapter is not None:
+        raise NotImplementedError("qwen4_bit_exact does not support LoRA on the MoE router")
     if hasattr(experts, "local_experts"):
-        gate_up = torch.stack([e.linear_fc1.weight for e in experts.local_experts])
-        down = torch.stack([e.linear_fc2.weight for e in experts.local_experts])
+        gate_up = torch.stack([_merged(e.linear_fc1) for e in experts.local_experts])
+        down = torch.stack([_merged(e.linear_fc2) for e in experts.local_experts])
     else:
         gate_up = _expert_weights(experts.linear_fc1, config.num_moe_experts)
         down = _expert_weights(experts.linear_fc2, config.num_moe_experts)
-    shared_gate, shared_up = shared.linear_fc1.weight.chunk(2, dim=0)
-    return (mlp.router.weight, gate_up, down, shared_gate, shared_up, shared.linear_fc2.weight, shared.gate_weight)
+    shared_gate, shared_up = _merged(shared.linear_fc1, lambda w, dim: w.chunk(2, dim=0))
+    return (router.weight, gate_up, down, shared_gate, shared_up, _merged(shared.linear_fc2), shared.gate_weight)
 
 
 # ------------------------------------------------------------------------------------------------
