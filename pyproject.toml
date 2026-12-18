@@ -314,6 +314,8 @@ skyrl_deepseek_v41 = "skyrl.backends.skyrl_train.patches.vllm.patch_deepseek_v41
 skyrl_kimi_k25_lora = "skyrl.backends.skyrl_train.patches.vllm_kimi_k25_lora:vllm_general_plugin"
 # Serves Beam with vLLM's BeamForCausalLM plus SupportsLoRA (vLLM 0.33's class has no LoRA support).
 skyrl_beam_lora = "skyrl.backends.skyrl_train.patches.vllm.patch_beam_lora:vllm_general_plugin"
+# Serves Qwen4 (qwen4_moe) with vLLM's Qwen4Exp classes; vLLM only registers the Qwen4Exp architecture names.
+skyrl_qwen4_moe = "skyrl.backends.skyrl_train.patches.vllm.patch_qwen4_moe:vllm_general_plugin"
 
 [tool.uv]
 # Resolve only the Linux architectures covered by the CUDA wheels, plus the
