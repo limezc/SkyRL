@@ -54,6 +54,8 @@ override-dependencies = [
     "apache-tvm-ffi==0.1.12",
     "nvidia-cutlass-dsl[cu13]==4.8.0",
     "quack-kernels[cu13]==0.6.5",
+    # vLLM 0.35 pins torchvision 0.29.2, which the cu130 index does not carry.
+    "torchvision==0.29.0",
     "flashinfer-jit-cache-sm110a==0.7.6.post1; platform_machine == 'aarch64'",
     "flashinfer-jit-cache-sm121a==0.7.6.post1; platform_machine == 'aarch64'",
 ]

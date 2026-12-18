@@ -29,6 +29,7 @@ from skyrl.train.config import SamplingParams
 from skyrl.train.generators.skyrl_gym_generator import SkyRLGymGenerator
 from tests.backends.skyrl_train.gpu.gpu_ci.conftest import ray_init
 from tests.backends.skyrl_train.gpu.gpu_ci.megatron.test_megatron_models import (
+    NEEDS_QWEN4_SLICE,
     QWEN4_4LAYER,
     QWEN38_4LAYER,
     _engine_overrides_for_model,
@@ -48,9 +49,6 @@ from tests.backends.skyrl_train.gpu.utils import (
 PROMPT_TOKENS = int(os.environ.get("SKYRL_QWEN38_QSA_PROMPT_TOKENS", "7680"))
 GENERATE_LENGTH = 256
 MAX_MODEL_LEN = PROMPT_TOKENS + 768 + 512  # prompt + response + chat-template headroom
-_NEEDS_QWEN4_SLICE = pytest.mark.skipif(
-    not os.path.isdir(QWEN4_4LAYER), reason="set SKYRL_QWEN4_4LAYER_PATH to a local Qwen4-35B-A3B slice"
-)
 NUM_PROMPTS = int(os.environ.get("SKYRL_QWEN38_QSA_NUM_PROMPTS", "8"))  # default: two per DP rank at EP=4
 
 
@@ -88,8 +86,8 @@ def _long_context_input(model_name, tokenizer):
         # keys elsewhere. The ep4 row above is the same configuration at CP=1.
         pytest.param(QWEN38_4LAYER, 1, 4, 4, 1e-1, id="qwen3.8-flash-next-4layer_cp4_ep4"),
         # Qwen4-35B-A3B (qwen4_moe) runs the same qwen4_exp layers. Its slice is not published.
-        pytest.param(QWEN4_4LAYER, 1, 1, 4, 1e-1, id="qwen4-35b-a3b-4layer_h100_ep4_qsa8k", marks=_NEEDS_QWEN4_SLICE),
-        pytest.param(QWEN4_4LAYER, 1, 4, 4, 1e-1, id="qwen4-35b-a3b-4layer_cp4_ep4", marks=_NEEDS_QWEN4_SLICE),
+        pytest.param(QWEN4_4LAYER, 1, 1, 4, 1e-1, id="qwen4-35b-a3b-4layer_h100_ep4_qsa8k", marks=NEEDS_QWEN4_SLICE),
+        pytest.param(QWEN4_4LAYER, 1, 4, 4, 1e-1, id="qwen4-35b-a3b-4layer_cp4_ep4", marks=NEEDS_QWEN4_SLICE),
     ],
 )
 async def test_qwen38_qsa_long_context_logprobs(model_name, tp, cp, num_gpus, threshold, monkeypatch):
