@@ -2,7 +2,23 @@
 
 `vllm-v0.36.0rc0-qwen4-bit-exact.patch` makes vLLM's Qwen4-35B-A3B path batch invariant under
 `VLLM_BATCH_INVARIANT=1`: a token's logprob does not depend on the batch, on prefill vs decode, or on
-chunking. SkyRL does not apply the patch yet. Nothing in it has run on a GPU.
+chunking. SkyRL does not apply the patch yet.
+
+Bit-exactness needs the NVFP4 KV cache and the FP8 indexer cache (`--kv-cache-dtype nvfp4
+--attention-config.indexer_kv_dtype fp8`). With a BF16 KV cache, `qwen4_exp/nvidia/qsa.py` attends with a Triton kernel
+for decode and FlashInfer for prefill, and the two differ. Stock v0.36.0rc0 refuses `VLLM_BATCH_INVARIANT=1` for Qwen4
+(`RuntimeError: VLLM batch_invariant mode is not supported for PLE_SHORT_CONV_ATTN`).
+
+## GPU results (8x B200, 2026-12-18, 4-layer Qwen4-35B-A3B slice, TP1, `VLLM_BATCH_INVARIANT=1`)
+
+64 sampled sequences, about 500 prompt and 1024 response tokens each. A token counts as a mismatch when its FP32
+logprob differs in any bit.
+
+| KV cache | decode vs prefill | prefill, concurrency 1 vs 32 |
+|---|---|---|
+| BF16 | 64,599 / 64,672 (first differing module: layer 3 attention core) | 0 / 64,672 |
+| NVFP4 + FP8 indexer | 0 / 65,008 | 0 / 65,008 |
+| BF16, patch applied, `VLLM_BATCH_INVARIANT=0` | 64,669 / 64,672 | 62,958 / 64,672 |
 
 ## Source
 

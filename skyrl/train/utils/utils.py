@@ -589,6 +589,37 @@ def validate_optimizer_offload_to_disk_cfg(cfg: SkyRLTrainConfig):
         raise ValueError("optimizer_offload_to_disk requires a local trainer.ckpt_path.")
 
 
+def _validate_qwen4_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:
+    """Check the settings that ``transformer_config_kwargs.qwen4_bit_exact`` needs to match the engines bit for bit.
+
+    The trainer's sparse-attention op attends over an NVFP4 KV cache and an FP8 indexer cache, so the engines must
+    use the same formats. With a BF16 KV cache, vLLM's sparse attention runs different kernels for decode and
+    prefill, and no trainer can match both.
+    """
+    mc = cfg.trainer.policy.megatron_config
+    if not (mc.transformer_config_kwargs or {}).get("qwen4_bit_exact", False):
+        return
+    name = "trainer.policy.megatron_config.transformer_config_kwargs.qwen4_bit_exact"
+    if cfg.trainer.strategy != "megatron":
+        raise ValueError(f"{name} needs trainer.strategy=megatron")
+    if not cfg.trainer.remove_microbatch_padding:
+        raise ValueError(f"{name} needs trainer.remove_microbatch_padding=true (packed sequences)")
+    if not cfg.trainer.fused_lm_head_logprob or cfg.trainer.fused_lm_head_logprob_backend != "vllm_bit_exact":
+        raise ValueError(
+            f"{name} needs trainer.fused_lm_head_logprob=true and trainer.fused_lm_head_logprob_backend=vllm_bit_exact"
+        )
+    engine_kwargs = cfg.generator.inference_engine.engine_init_kwargs or {}
+    kv_dtype = engine_kwargs.get("kv_cache_dtype", "auto")
+    indexer_dtype = (engine_kwargs.get("attention_config") or {}).get("indexer_kv_dtype")
+    if kv_dtype != "nvfp4" or indexer_dtype != "fp8":
+        raise ValueError(
+            f"{name} needs generator.inference_engine.engine_init_kwargs.kv_cache_dtype=nvfp4 and "
+            f"engine_init_kwargs.attention_config.indexer_kv_dtype=fp8, got {kv_dtype!r} and {indexer_dtype!r}"
+        )
+    if os.environ.get("VLLM_BATCH_INVARIANT") != "1":
+        raise ValueError(f"{name} needs VLLM_BATCH_INVARIANT=1 in the launching environment")
+
+
 def validate_cfg(cfg: SkyRLTrainConfig):
     if cfg.trainer.strategy == "fsdp2":
         import warnings
@@ -625,6 +656,7 @@ def validate_cfg(cfg: SkyRLTrainConfig):
     _validate_draft_weight_sync_cfg(cfg)
     _validate_expert_nvfp4_cfg(cfg)
     _apply_kv_cache_qat_cfg(cfg)
+    _validate_qwen4_bit_exact_cfg(cfg)
 
     from skyrl.backends.skyrl_train.utils.ppo_utils import (
         AdvantageEstimatorRegistry,

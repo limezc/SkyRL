@@ -336,3 +336,44 @@ def test_vllm_bit_exact_lm_head_backend_passes_temperature_and_the_unscaled_weig
     assert entropy.isfinite().all() and not entropy.requires_grad
     logprobs.sum().backward()
     assert hidden.grad is not None and hidden.grad.abs().sum() > 0
+
+
+def _bit_exact_cfg(kv_cache_dtype="nvfp4", indexer_kv_dtype="fp8"):
+    from skyrl.train.config import SkyRLTrainConfig
+
+    cfg = SkyRLTrainConfig()
+    cfg.trainer.strategy = "megatron"
+    cfg.trainer.remove_microbatch_padding = True
+    cfg.trainer.fused_lm_head_logprob = True
+    cfg.trainer.fused_lm_head_logprob_backend = "vllm_bit_exact"
+    cfg.trainer.policy.megatron_config.transformer_config_kwargs = {"qwen4_bit_exact": True}
+    cfg.generator.inference_engine.engine_init_kwargs = {
+        "kv_cache_dtype": kv_cache_dtype,
+        "attention_config": {"indexer_kv_dtype": indexer_kv_dtype},
+    }
+    return cfg
+
+
+def test_config_check_requires_the_nvfp4_kv_cache_and_the_bit_exact_lm_head(monkeypatch):
+    from skyrl.train.utils.utils import _validate_qwen4_bit_exact_cfg
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    _validate_qwen4_bit_exact_cfg(_bit_exact_cfg())
+
+    with pytest.raises(ValueError, match="kv_cache_dtype=nvfp4"):
+        _validate_qwen4_bit_exact_cfg(_bit_exact_cfg(kv_cache_dtype="auto"))
+    with pytest.raises(ValueError, match="indexer_kv_dtype=fp8"):
+        _validate_qwen4_bit_exact_cfg(_bit_exact_cfg(indexer_kv_dtype="bfloat16"))
+
+    cfg = _bit_exact_cfg()
+    cfg.trainer.fused_lm_head_logprob_backend = "torch"
+    with pytest.raises(ValueError, match="vllm_bit_exact"):
+        _validate_qwen4_bit_exact_cfg(cfg)
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT=1"):
+        _validate_qwen4_bit_exact_cfg(_bit_exact_cfg())
+
+    off = _bit_exact_cfg(kv_cache_dtype="auto")
+    off.trainer.policy.megatron_config.transformer_config_kwargs = {}
+    _validate_qwen4_bit_exact_cfg(off)
