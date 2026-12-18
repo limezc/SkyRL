@@ -85,6 +85,9 @@ not mirror it.
   `v0.36.0rc0` (`86057816a9`). The port is one commit on that tag.
 - One change on top of the port: the GDN chunk buffer pool has one buffer per request slot
   (`max_num_seqs`). See "Concurrency".
+- The patched tree is the branch `qwen4-bit-exact-on-v0.36.0rc0` of https://github.com/xinyuangui2/vllm
+  (`534b65ec28`). The patch file here is `git diff v0.36.0rc0` of that branch. Change the branch first,
+  then regenerate the patch file.
 
 ## Concurrency
 
