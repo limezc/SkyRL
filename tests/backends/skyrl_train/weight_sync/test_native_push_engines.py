@@ -169,7 +169,7 @@ def test_native_nccl_trainer_agrees_packing_during_initialization(monkeypatch):
         source=source,
     )
 
-    # vLLM >= 0.35 also sends ``use_load_plan`` (off unless requested).
+    # Newer vLLM also sends ``use_load_plan`` (off unless requested).
     events = [(event, {k: v for k, v in info.items() if k != "use_load_plan"}) for event, info in client.events]
     assert events == [
         (
@@ -252,7 +252,7 @@ def test_native_ipc_trainer_preserves_serialized_fp8_mixed_stream(monkeypatch):
         )
         if "tensor_sizes" in PackedIpcChunk.__dataclass_fields__:
             chunk["tensor_sizes"] = [tensor.nbytes for _, tensor in pairs]
-        else:  # vLLM >= 0.35: one chunk, which is the first and the last
+        else:  # newer vLLM: one chunk, which is the first and the last
             chunk.update(chunk_capacity=buffer_size_bytes, last=True)
         yield PackedIpcChunk(**chunk)
 

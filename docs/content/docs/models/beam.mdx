@@ -10,7 +10,7 @@ SkyRL has Day 0 support for [Beam](https://huggingface.co/reflection/Beam-1.0-50
 The examples run DAPO on DAPO-Math-17K and evaluate on AIME24 and AIME25, with Megatron training and vLLM generating on the same GPUs.
 
 <Callout type="info">
-Beam runs on `main`: vLLM 0.35 serves it and the pinned Megatron-Bridge trains it, both installed by SkyRL's `megatron` extra.
+Beam runs on `main`: vLLM serves it and the pinned Megatron-Bridge trains it, both installed by SkyRL's `megatron` extra.
 </Callout>
 
 ## Setup
@@ -138,7 +138,7 @@ AIME25 is logged as `eval/aime-2025/*`. AIME24 is logged as `eval/math_dapo/*` b
 
 ## How it works
 
-- **vLLM and Megatron-Bridge.** vLLM 0.35 serves Beam, and Megatron-Bridge builds it as a megatron-core `HybridModel`, with sandwich norms,
+- **vLLM and Megatron-Bridge.** vLLM serves Beam, and Megatron-Bridge builds it as a megatron-core `HybridModel`, with sandwich norms,
   hybrid sliding-window and NoPE attention with SSMax, per-head Q/K norms, an output gate, a final logit softcap and an FP32 MoE router.
   SkyRL registers a `BeamConfig` for transformers (which ships one only from 5.22) and applies the final logit softcap in its fused LM-head logprob path.
 - **Colocated training and generation.** Weights sync in memory after each step. The FP32 router weights stay FP32 through the sync.

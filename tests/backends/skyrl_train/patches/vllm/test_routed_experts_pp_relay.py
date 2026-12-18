@@ -158,7 +158,7 @@ def test_receive_defers_to_comm_postprocess_and_pops_key(relay, make_capturer):
 
 
 def test_receive_takes_the_routes_out_before_vllm_checks_the_received_keys(relay, make_capturer):
-    """vLLM 0.35's NCCL receive ends with ``check_intermediate_tensors`` against the declared keys."""
+    """vLLM's NCCL receive ends with ``check_intermediate_tensors`` against the declared keys."""
     import functools
 
     from vllm.distributed.pp_transport import check_intermediate_tensors, row_specs
@@ -266,7 +266,7 @@ def test_general_plugin_installs_config_patch_in_a_fresh_vllm_process(relay, env
     ],
 )
 def test_active_relay_selects_the_nccl_pp_transport(relay, monkeypatch, relay_env, transport, expected):
-    """vLLM 0.35's copy-engine PP transport rejects the undeclared routed_experts tensor."""
+    """vLLM's copy-engine PP transport rejects the undeclared routed_experts tensor."""
     for name, value in ((relay.PP_RELAY_ENV, relay_env), (relay.PP_TRANSPORT_ENV, transport)):
         if value is None:
             monkeypatch.delenv(name, raising=False)

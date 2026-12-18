@@ -199,7 +199,7 @@ class _MlaAttention(torch.nn.Module, AttentionLayerBase):
     def get_attn_backend(self):
         raise NotImplementedError
 
-    def get_kv_cache_config(self, vllm_config):  # vLLM 0.35 renamed get_kv_cache_spec
+    def get_kv_cache_config(self, vllm_config):
         return None
 
     def process_weights_after_loading(self, act_dtype):

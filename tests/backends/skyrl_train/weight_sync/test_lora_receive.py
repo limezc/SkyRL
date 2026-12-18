@@ -279,7 +279,7 @@ def test_ipc_engine_lora_round_releases_packed_buffer_mapping(monkeypatch):
     engine = get_skyrl_ipc_engine()(None, vllm_config, torch.device("cpu"), _FakeModel([]))
     engine.skyrl_set_lora_receive_target(build_lora_receive_target("t", {}, {}))
     if hasattr(engine, "_packed_consumer"):
-        # vLLM >= 0.35: the packed transfer goes through a consumer opened at start and closed at finish.
+        # Newer vLLM: the packed transfer goes through a consumer opened at start and closed at finish.
         import vllm.distributed.weight_transfer.packed_tensor as packed_tensor
 
         closed = []
