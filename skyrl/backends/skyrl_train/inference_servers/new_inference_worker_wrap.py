@@ -390,6 +390,8 @@ class NewInferenceWorkerWrap:
         buffers live in the weights pool but are not sent by the broadcast (e.g.
         non-persistent rotary ``inv_freq``), so save them here and restore on
         wake -- as GPUWorker.sleep(level=2) does.
+        Parameters named by ``sleep_preserve_parameter_names`` are not sent either
+        (the trainer keeps them frozen), so they are saved and restored the same way.
 
         The drafter's buffers are saved too: the weight sync reloads its
         parameters, but nothing else restores its buffers.
@@ -407,6 +409,14 @@ class NewInferenceWorkerWrap:
             {name: buf.cpu().clone() for name, buf in draft.named_buffers()} if draft is not None else {}
         )
         self._skyrl_saved_model_state = save_model_state_tensors(self.model_runner)
+        # Parameters the weight sync never resends (vLLM's sleep_preserve_parameter_names, e.g. the
+        # frozen PLE table of Qwen3.8 / Qwen4): the discard below would bring them back zeroed.
+        # GPUWorker.sleep keeps them through its discardable set; this path saves them like buffers.
+        self._skyrl_saved_preserved_params = (
+            {}
+            if offload_weights
+            else {name: param.detach().cpu().clone() for name, param in self._skyrl_preserved_parameters().items()}
+        )
         offload_tags = ("runtime", "cudagraph", "kv_cache") if offload_kv else ("runtime", "cudagraph")
         if offload_weights:
             offload_tags += ("weights",)
@@ -441,6 +451,12 @@ class NewInferenceWorkerWrap:
                 self._skyrl_restore_buffers(draft, "_skyrl_saved_draft_buffers")
             restore_model_state_tensors(self.model_runner, getattr(self, "_skyrl_saved_model_state", {}))
             self._skyrl_saved_model_state = {}
+            saved_params = getattr(self, "_skyrl_saved_preserved_params", None)
+            if saved_params:
+                for name, param in self._skyrl_preserved_parameters().items():
+                    if name in saved_params:
+                        param.data.copy_(saved_params[name])
+                self._skyrl_saved_preserved_params = {}
         # Re-assert the serialized-FP8 KV scales after the KV pool remaps (no-op
         # without fp8 KV cache or on a real-checkpoint boot). This path skips
         # Worker.wake_up, so the vllm_compat wake patch never sees it.
@@ -451,6 +467,16 @@ class NewInferenceWorkerWrap:
                 self.model_runner.extensible_kv_cache.recommit()
                 self._skyrl_released_extensible_kv = False
             normalize_fp8_kv_scales_after_wake(self.model_runner)
+
+    def _skyrl_preserved_parameters(self) -> dict:
+        """The model's parameters that match vLLM's ``sleep_preserve_parameter_names`` (0.35+)."""
+        import fnmatch
+
+        patterns = list(getattr(getattr(self, "model_config", None), "sleep_preserve_parameter_names", None) or ())
+        if not patterns:
+            return {}
+        named = dict(self.model_runner.model.named_parameters())
+        return {name: named[name] for pattern in patterns for name in fnmatch.filter(named, pattern)}
 
     def _skyrl_draft_model(self):
         """The spec-decode drafter module, or None when there is no drafter."""
