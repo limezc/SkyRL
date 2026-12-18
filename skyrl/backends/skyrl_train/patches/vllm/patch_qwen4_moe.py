@@ -1,9 +1,10 @@
 """``vllm.general_plugins`` entry point: serve Qwen4 (HF ``qwen4_moe``, e.g. ``Qwen/Qwen4-35B-A3B``).
 
 transformers 5.26 defines ``Qwen4Moe*`` as plain subclasses of ``Qwen4Exp*`` (Qwen3.8-Flash-Next): same
-modules and checkpoint layout, only the config defaults and the MTP layer-type names differ. vLLM (as of
-vllm-project/vllm@67664d0b) implements the architecture only as ``Qwen4Exp*`` and does not know the
-``Qwen4Moe*`` names. This plugin, in every vLLM process:
+modules and checkpoint layout, only the config defaults and the MTP layer-type names differ. vLLM v0.36.0rc0
+registers ``Qwen4MoeForConditionalGeneration`` and its ``MODELS_CONFIG_MAP`` entry. It does not register
+``Qwen4MoeForCausalLM`` (``language_model_only``) or warm up the ``qwen4_moe`` model types. This plugin, in every
+vLLM process, fills in whatever the installed vLLM lacks:
 
 - registers ``Qwen4MoeForConditionalGeneration`` / ``Qwen4MoeForCausalLM`` to vLLM's ``Qwen4Exp`` classes
   (``ctx.get_hf_config(Qwen4ExpConfig)`` accepts a ``Qwen4MoeConfig``, which subclasses it);
@@ -13,8 +14,8 @@ vllm-project/vllm@67664d0b) implements the architecture only as ``Qwen4Exp*`` an
 
 Not covered: MTP speculative decoding (``Qwen4ExpMTP`` and its arch-config convertor), which SkyRL does not use.
 
-TODO: remove once the pinned vLLM registers ``Qwen4MoeForConditionalGeneration`` (drop this module and its
-entry point in ``pyproject.toml``).
+TODO: remove once the pinned vLLM registers ``Qwen4MoeForCausalLM`` and warms up ``qwen4_moe`` (drop this module
+and its entry point in ``pyproject.toml``).
 """
 
 from __future__ import annotations

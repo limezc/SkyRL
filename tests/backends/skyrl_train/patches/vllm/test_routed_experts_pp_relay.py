@@ -125,8 +125,8 @@ def test_load_rejects_partition_mismatch_and_dtype(make_capturer):
 
 def test_receive_defers_to_comm_postprocess_and_pops_key(relay, make_capturer):
     """The load runs inside ``wait_for_comm`` after the TP all-gather postprocess, not earlier."""
+    from vllm.distributed.pp_transport import AsyncIntermediateTensors
     from vllm.sequence import IntermediateTensors
-    from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
     stage1 = make_capturer(1, 2)
     routes = _routes(4, 2)[:, : stage1.start_layer].contiguous()
@@ -156,7 +156,7 @@ def test_receive_defers_to_comm_postprocess_and_pops_key(relay, make_capturer):
         relay._install_receive(IntermediateTensors({"hidden_states": torch.zeros(4, 2)}), stage1, num_tokens=4)
 
 
-def _fake_vllm_config(pp_size=2, dcp_size=1):
+def _fake_vllm_config(pp_size=2, pcp_size=1):
     return SimpleNamespace(
         aux_output_config=SimpleNamespace(enabled=True),
         use_v2_model_runner=True,
@@ -164,7 +164,7 @@ def _fake_vllm_config(pp_size=2, dcp_size=1):
         cache_config=SimpleNamespace(enable_prefix_caching=True),
         speculative_config=None,
         parallel_config=SimpleNamespace(
-            pipeline_parallel_size=pp_size, decode_context_parallel_size=dcp_size, prefill_context_parallel_size=1
+            pipeline_parallel_size=pp_size, decode_context_parallel_size=1, prefill_context_parallel_size=pcp_size
         ),
         kv_transfer_config=None,
     )
@@ -181,7 +181,7 @@ def test_config_patch_lifts_only_the_pp_rejection(relay):
     patched(config)
     assert config.parallel_config.pipeline_parallel_size == 2  # restored
     with pytest.raises(ValueError, match="context parallelism"):
-        patched(_fake_vllm_config(pp_size=2, dcp_size=2))
+        patched(_fake_vllm_config(pp_size=2, pcp_size=2))
 
 
 _PLUGIN_PROBE = """

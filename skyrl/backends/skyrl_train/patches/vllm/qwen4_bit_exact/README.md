@@ -1,0 +1,38 @@
+# Qwen4 batch-invariant vLLM kernels (patch for vLLM v0.36.0rc0)
+
+`vllm-v0.36.0rc0-qwen4-bit-exact.patch` makes vLLM's Qwen4-35B-A3B path batch invariant under
+`VLLM_BATCH_INVARIANT=1`: a token's logprob does not depend on the batch, on prefill vs decode, or on
+chunking. SkyRL does not apply the patch yet. Nothing in it has run on a GPU.
+
+## Source
+
+- https://github.com/vllm-project/zero-mismatch-rl, branch `vllm/qwen4-35b-a3b`, commit `6ec3346961`
+  (Apache-2.0). That branch reports `0 / 682,536` rollout/trainer logprob bit mismatches on 8x GB200.
+- The branch's base is not a public vLLM revision, so the changes are ported to the pinned
+  `v0.36.0rc0` (`86057816a9`). The port is one commit on that tag.
+
+## Contents
+
+- 6 new files: `cublaslt_bi_cuda.py` (fixed-tree GEMM), `bi_hc_down_silu_cuda.py` + `.cu` (gated
+  residual), `bi_qsa_topk_cuda.py` (deterministic top-k), `gdn_bi_cuda.py` and `gdn_bi_chunk_cuda.py`
+  (chunk-form GDN prefill and decode replay, SM100 only).
+- 15 modified files. Git merges 11 without conflict. Four need manual resolution:
+
+| file | resolution |
+|---|---|
+| `qwen_gdn_linear_attn.py` (7 regions) | Keeps the v0.36.0rc0 structure and adds the chunk-form GDN paths. Speculative decoding under `VLLM_BATCH_INVARIANT=1` is allowed only with the SM100 chunk-form kernels; upstream rejects it everywhere. |
+| `trtllm_bf16_moe.py` | Keeps both static methods. |
+| `qsa.py` | Keeps v0.36.0rc0: it has no CAKE small-batch decode branch for the source's guard. |
+| `layernorm_guard.py` | Keeps the source's 8 rows per block under batch-invariant mode (upstream: 1). |
+
+## Checks run (CPU only)
+
+- The patch applies to the installed `vllm==0.36.0rc0` wheel without fuzz:
+  `patch -p1 -d <site-packages> --dry-run < vllm-v0.36.0rc0-qwen4-bit-exact.patch`.
+- Every patched file compiles, every `vllm` import in it resolves, and it has no undefined names.
+- 19 of the 20 patched Python modules import on CPU. `vllm.models.qwen4_exp.nvidia.qsa` fails with the
+  same circular import as the unpatched wheel when it is imported before its package.
+
+## Remove
+
+Delete this folder when vLLM carries these kernels, or when SkyRL pins a vLLM build that includes them.
