@@ -52,7 +52,9 @@ def _selection(lengths, pad_to, seed):
 
 
 @pytest.mark.skipif(not _cudnn_qsa_available(), reason="needs SM100/SM103 and cudnn.ops.qsa_forward")
-@pytest.mark.parametrize("heads", [(24, 2), (12, 1)], ids=["24q2kv", "12q1kv"])
+@pytest.mark.parametrize(
+    "heads", [(24, 2), (12, 1), (16, 2), (8, 1)], ids=["24q2kv", "12q1kv", "qwen4_16q2kv", "qwen4_8q1kv"]
+)
 def test_cudnn_qsa_matches_sdpa(heads, monkeypatch):
     from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp import modules
 
