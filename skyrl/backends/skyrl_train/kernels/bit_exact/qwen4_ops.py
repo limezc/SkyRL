@@ -661,8 +661,8 @@ def sparse_attention_reference(
         length = end - start
         q_s, k_s, v_s = q[start:end], k[start:end], v[start:end]
         if length <= indexer_budget:
-            # Not the cuDNN SDPA backend: it returns wrong output when a process maps two cuDNN versions, which
-            # the Megatron images do (#2636).
+            # Not the cuDNN SDPA backend: on B200 with torch 2.14 it returns wrong output for BF16 at head dim 256
+            # with at most 16 query heads and 4096 or more keys.
             with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
                 dense = F.scaled_dot_product_attention(
                     q_s.transpose(0, 1)[None],
