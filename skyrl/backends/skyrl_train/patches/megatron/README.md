@@ -482,18 +482,18 @@ Mean |logprob diff| over the response tokens, as the tests print them. Compare a
 newest column on the same GPU type and add a column for it. A column changes one pin at a time
 where possible, so a shift can be pinned on Megatron or on vLLM.
 
-| row / metric (threshold) | before 2026-10 | main 86c0bd69 | megatron bump | bump rebased on 7d4b02fe | vLLM 0.33 bump (#2604) | megatron bump (#2849) | vLLM 0.35 bump (#2930) |
-|---|---|---|---|---|---|---|---|
-| megatron-core / Megatron-Bridge | not recorded | 07147d69 / c4067f50 | ed9c2c8c / 7171584b | ed9c2c8c / 7171584b | ed9c2c8c / 7171584b | 73c11cf6 / 52eccef3 | 73c11cf6 / 52eccef3 |
-| vLLM | not recorded | 0.32.0 | 0.32.0 | 0.32.0 | 0.33.0 | 0.33.0 | 0.35.0 |
-| GPU | not recorded | 4x B200 | 4x B200 | 4x B200 | 4x H100 | 8x H100 | 8x H100 |
-| `glm-5.3-flash-4layer_h100_tp2_ep4`: Megatron vs vLLM (< 0.1) | 0.0651 | 0.0634 | 0.0702, 0.0731 | 0.0654 | 0.0650 | 0.0643 | 0.0627, 0.0654 |
-| ... vLLM before vs after weight sync (< 0.3) | - | 0.1321 | 0.1459, 0.1257 | 0.1338 | 0.1295 | 0.1338 | 0.1413, 0.1278 |
-| `..._kpool_beyond_topk`: Megatron vs vLLM (< 0.1) | 0.0527 | 0.0553 | 0.0536 | 0.0583 | 0.0541 | 0.0542 | 0.0525 |
-| ... vLLM before vs after weight sync (< 0.5) | 0.351 | 0.2867 | 0.2906 | 0.2835 | 0.2897 | 0.2926 | 0.2877 |
-| `..._adapter` (`test_megatron_lora_models.py`): zero adapter (< 0.1) | 0.0620 | 0.0656 | 0.0632 | 0.0650 | 0.0659 | 0.0656 | 0.0657 |
-| ... stale sampler vs perturbed Megatron (> 0.1) | - | 0.1532 | 0.1561 | 0.1532 | 0.1583 | 0.1572 | 0.1601 |
-| ... updated adapter (< 0.1) | - | 0.0653 | 0.0618 | 0.0661 | 0.0651 | 0.0672 | 0.0664 |
+| row / metric (threshold) | before 2026-10 | main 86c0bd69 | megatron bump | bump rebased on 7d4b02fe | vLLM 0.33 bump (#2604) | megatron bump (#2849) | vLLM 0.35 bump (#2930) | main ee6b2c39, B200 | vLLM 0.35 bump (#2930), B200 |
+|---|---|---|---|---|---|---|---|---|---|
+| megatron-core / Megatron-Bridge | not recorded | 07147d69 / c4067f50 | ed9c2c8c / 7171584b | ed9c2c8c / 7171584b | ed9c2c8c / 7171584b | 73c11cf6 / 52eccef3 | 73c11cf6 / 52eccef3 | 73c11cf6 / 52eccef3 | 73c11cf6 / 52eccef3 |
+| vLLM | not recorded | 0.32.0 | 0.32.0 | 0.32.0 | 0.33.0 | 0.33.0 | 0.35.0 | 0.33.0 | 0.35.0 |
+| GPU | not recorded | 4x B200 | 4x B200 | 4x B200 | 4x H100 | 8x H100 | 8x H100 | 8x B200 | 8x B200 |
+| `glm-5.3-flash-4layer_h100_tp2_ep4`: Megatron vs vLLM (< 0.1) | 0.0651 | 0.0634 | 0.0702, 0.0731 | 0.0654 | 0.0650 | 0.0643 | 0.0627, 0.0654 | 0.0894 | 0.0861, 0.0841 |
+| ... vLLM before vs after weight sync (< 0.3) | - | 0.1321 | 0.1459, 0.1257 | 0.1338 | 0.1295 | 0.1338 | 0.1413, 0.1278 | 0.1642 | 0.1560, 0.1580 |
+| `..._kpool_beyond_topk`: Megatron vs vLLM (< 0.1) | 0.0527 | 0.0553 | 0.0536 | 0.0583 | 0.0541 | 0.0542 | 0.0525 | 0.0753 | 0.0735 |
+| ... vLLM before vs after weight sync (< 0.5) | 0.351 | 0.2867 | 0.2906 | 0.2835 | 0.2897 | 0.2926 | 0.2877 | 0.2829 | 0.2817 |
+| `..._adapter` (`test_megatron_lora_models.py`): zero adapter (< 0.1) | 0.0620 | 0.0656 | 0.0632 | 0.0650 | 0.0659 | 0.0656 | 0.0657 | - | 0.0830 |
+| ... stale sampler vs perturbed Megatron (> 0.1) | - | 0.1532 | 0.1561 | 0.1532 | 0.1583 | 0.1572 | 0.1601 | - | 0.1681 |
+| ... updated adapter (< 0.1) | - | 0.0653 | 0.0618 | 0.0661 | 0.0651 | 0.0672 | 0.0664 | - | 0.0828 |
 
 Two values in a cell are two runs. The megatron bump sits about 0.008 above main on `tp2_ep4`
 (reproduced, not investigated, well inside 0.1); the same pins with vLLM 0.31.0 gave 0.0630 there.
@@ -517,5 +517,10 @@ and within 0.011 on vLLM before vs after weight sync. Two values in the `tp2_ep4
 next to another test on the same node. The same run gave `tp2_cp2_ep4` 0.0620 / 0.1381 and
 `tp2_cp2_ep4_kpool_beyond_topk` 0.0544 / 0.2872. The bump removes four of the five parts of
 `patches/vllm/patch_glm5next_lora_packing.py`, because vLLM 0.35.0 ships them; the `_adapter` row is the GPU check
-for that. One B200 run of `tp2_ep4` on the bump, next to other tests, gave 0.0841 / 0.1580 (under the threshold;
-not reproduced on H100).
+for that. 
+The two B200 columns are the first on B200 with the #2849 Megatron pins: main `ee6b2c39` (vLLM 0.33.0) and
+the vLLM 0.35 bump, on the same node with the same model files. They agree within 0.004 on Megatron vs vLLM,
+so the bump does not move GLM-5.3-Flash on B200. Both sit about 0.02 above the H100 columns on Megatron vs
+vLLM and on the adapter checks; that offset is older than this bump (the last B200 column before these,
+`bump rebased on 7d4b02fe`, has vLLM 0.32 and the older Megatron pins). On B200 the bump also gave
+`tp2_cp2_ep4` 0.0878 / 0.1422 and `tp2_cp2_ep4_kpool_beyond_topk` 0.0744 / 0.2862.
