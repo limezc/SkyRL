@@ -30,8 +30,21 @@ TP1 engine, NVFP4 KV cache, `min_tokens=0`, 32 sequences of 512 response tokens 
 
 With SkyRL's default `min_tokens=1` the first response token of each sequence differs by 1 to 2 ulp (28 / 16,381).
 
-Full Qwen4-35B-A3B, engine only (NVFP4 KV cache, prefix caching off): decode vs prefill 0 / 57,737, and prefill at
-concurrency 1 vs 32 0 / 57,737.
+With an entropy bonus (`entropy_loss_coef=0.01`, lr 1e-4) the weights change between steps (grad norm 0.049,
+0.0033, 0.0024), and three steps give 0 / 16,384 each.
+
+Full Qwen4-35B-A3B, engine only, one B200, TP1, NVFP4 KV cache, 64 sequences. Decode vs prefill and prefill at
+concurrency 1 vs 32 give the same count in every row.
+
+| arm | bit mismatches | tok/s |
+|---|---|---|
+| prefix caching off | 0 / 57,737 | 3,849 |
+| prefix caching on | 0 / 57,737 | 3,846 |
+| MTP-3 (`index_share_for_mtp_iteration`) | 0 / 61,306 | 5,198 |
+| prefix caching off, `VLLM_BATCH_INVARIANT=0` | 56,564 / 57,967 | 5,158 |
+
+Full fine-tuning of the 40-layer model does not fit one B200 at TP = EP = 1: Megatron's parameter and gradient
+buffers alone need more than 180 GB.
 
 ## Source
 
