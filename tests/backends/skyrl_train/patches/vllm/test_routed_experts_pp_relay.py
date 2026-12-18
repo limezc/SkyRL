@@ -157,6 +157,33 @@ def test_receive_defers_to_comm_postprocess_and_pops_key(relay, make_capturer):
         relay._install_receive(IntermediateTensors({"hidden_states": torch.zeros(4, 2)}), stage1, num_tokens=4)
 
 
+def test_send_check_accepts_the_routes_and_still_rejects_other_undeclared_keys(relay, monkeypatch):
+    """vLLM 0.36.0rc0's NCCL send checks the outgoing keys against the next stage's declared keys."""
+    import vllm.distributed.parallel_state as ps
+    from vllm.distributed.pp_transport import (
+        NcclTransport,
+        intermediate_tensor_specs,
+    )
+    from vllm.sequence import IntermediateTensors
+
+    monkeypatch.setattr(ps, "get_tp_group", lambda: None)
+    sent = []
+    pp_group = SimpleNamespace(isend_tensor_dict=lambda tensors, **kwargs: sent.append(tensors) or ["meta", "work"])
+    transport = object.__new__(NcclTransport)
+    transport.send_specs = intermediate_tensor_specs(
+        IntermediateTensors({"hidden_states": torch.zeros(4, 2)}), frozenset()
+    )
+    transport.send_all_gather = {}
+
+    hidden, routes = torch.zeros(3, 2), torch.zeros(3, 5, TOP_K, dtype=torch.int32)
+    transport.send({"hidden_states": hidden, "routed_experts": routes}, pp_group)
+    assert list(sent[-1]) == ["hidden_states", "routed_experts"] and transport.send_work == ["work"]
+    with pytest.raises(RuntimeError, match="do not match the receiving"):
+        transport.send({"hidden_states": hidden, "other": routes}, pp_group)
+    with pytest.raises(RuntimeError, match="do not match the receiving"):
+        transport.send({"routed_experts": routes}, pp_group)
+
+
 def _fake_vllm_config(pp_size=2, pcp_size=1):
     return SimpleNamespace(
         aux_output_config=SimpleNamespace(enabled=True),

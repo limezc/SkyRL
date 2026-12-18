@@ -23,6 +23,8 @@ NVLink nodes). That transport receives into the stage's declared intermediate te
 the undeclared ``"routed_experts"`` key, so the relay sets ``VLLM_PP_TRANSPORT=nccl`` in every vLLM
 process when it is active (:func:`_use_nccl_pp_transport`). The NCCL path checks the received keys
 too, after its postprocessing; :func:`_install_receive` takes the routes out before that check.
+vLLM 0.36.0rc0 moves the check to the sending stage (``check_intermediate_tensors`` in
+``vllm.distributed.pp_transport``); :func:`_patch_send_check` makes that check skip the routes.
 
 Remove once the pinned vLLM includes the upstream relay.
 """
@@ -304,6 +306,28 @@ def _install_receive(intermediate_tensors: Any, capturer: Any, num_tokens: int) 
     postprocess.insert(index, lambda: load(get(intermediate_tensors, "tensors")))
 
 
+def _patch_send_check() -> None:
+    """Make vLLM's PP send check accept the relayed routes.
+
+    vLLM 0.36.0rc0's ``NcclTransport.send`` calls ``check_intermediate_tensors`` on the outgoing
+    tensors and raises on any key the next stage did not declare. The wrapper checks every tensor
+    except the routes. A no-op on a vLLM without that function (0.35.0 and older).
+    """
+    try:
+        import vllm.distributed.pp_transport as pp_transport
+    except ImportError:
+        return
+    original = getattr(pp_transport, "check_intermediate_tensors", None)
+    if original is None:
+        return
+
+    @functools.wraps(original)
+    def check_intermediate_tensors(tensors, expected):
+        return original({k: t for k, t in tensors.items() if k != PP_ROUTED_EXPERTS_KEY}, expected)
+
+    pp_transport.check_intermediate_tensors = check_intermediate_tensors
+
+
 def _patch_model_runner() -> None:
     import vllm.distributed.parallel_state as parallel_state
     from vllm.sequence import IntermediateTensors
@@ -340,6 +364,7 @@ def apply_pp_relay_worker_patch() -> bool:
     _use_nccl_pp_transport()
     _patch_capturer()
     _patch_connector()
+    _patch_send_check()
     _patch_model_runner()
     _WORKER_PATCHED = True
     logger.info("Installed the R3 pipeline-parallel relay patch")
