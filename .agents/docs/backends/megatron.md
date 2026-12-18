@@ -85,6 +85,11 @@ comes from a PyTorch reference of the same math. No model uses them yet.
 - `vllm_kernels.py`: `init_vllm_batch_invariance` (process-wide: replaces the CUDA `softmax` / `log_softmax` /
   `bmm` / `mean` kernels, pins NCCL to one channel), `vllm_linear`, `VLLMLoRAKernel` (vLLM's `PunicaWrapperGPU`
   with every token on adapter slot 0).
+- `qwen4_ops.py`: Qwen4 (`qwen4_moe`) ops on packed tokens: `hc_mix_op`, `hc_combine_and_mix_op` (gated
+  residual), `ple_op`, `gdn_op`, and the `*_reference` functions they differentiate. The kernels need vLLM
+  v0.36.0rc0 with `patches/vllm/qwen4_bit_exact/` applied and an SM100 GPU. Not written yet: sparse attention, MoE,
+  LM-head logprobs, the Megatron wiring. Tests: `tests/backends/skyrl_train/kernels/test_bit_exact_qwen4_ops.py`
+  (CPU, references vs the HF modules) and `gpu_ci/test_bit_exact_qwen4_ops.py` (GPU).
 - Tests: `tests/backends/skyrl_train/kernels/test_bit_exact.py` (CPU, stand-in kernels) and
   `tests/backends/skyrl_train/gpu/gpu_ci/test_bit_exact_linear.py` (GPU, needs `VLLM_BATCH_INVARIANT=1` and its
   own process).
