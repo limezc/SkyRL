@@ -406,12 +406,15 @@ QSA_FLEX_PAD = 2048
 _QSA_FLEX = os.environ.get("SKYRL_QWEN4_QSA_FLEX", "1") != "0"
 _flex_attention = None
 # Blackwell fast path: cuDNN frontend's QSA kernels (NVIDIA/cudnn-frontend#1765; SM100/SM103, BF16,
-# head dim 256, 24Q/2KV or 12Q/1KV, 4-token blocks), 1.7-3.5x FlexAttention fwd+bwd at 8-10K
+# head dim 256, 24Q/2KV, 12Q/1KV, 16Q/2KV or 8Q/1KV, 4-token blocks), 1.7-3.5x FlexAttention fwd+bwd at 8-10K
 # tokens. Needs a cudnn-frontend with ``cudnn.ops.qsa_forward`` (>= 1.32; until it is on PyPI,
 # the GitHub dev wheel via ``uv run --with``); without it, or elsewhere, FlexAttention runs.
 # SKYRL_QWEN4_QSA_CUDNN=0 forces FlexAttention.
 _QSA_CUDNN = os.environ.get("SKYRL_QWEN4_QSA_CUDNN", "1") != "0"
-_CUDNN_QSA_HEADS = {(24, 2), (12, 1)}
+# Per-rank (query heads, KV heads): Qwen3.8 24/2 (TP1) and 12/1 (TP2); Qwen4 16/2 (TP1) and 8/1 (TP2),
+# which cudnn-frontend 1.35.0 added for packed bitmap and indexed QSA training on Blackwell
+# (NVIDIA/cudnn-frontend#3300).
+_CUDNN_QSA_HEADS = {(24, 2), (12, 1), (16, 2), (8, 1)}
 _cudnn_qsa_ops = None
 
 
