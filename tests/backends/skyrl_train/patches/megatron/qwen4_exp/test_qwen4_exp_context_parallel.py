@@ -322,8 +322,9 @@ def _cp_attention_case(cp, scale_len, device):
     return r, lengths, cu, masks
 
 
-def _cp_attention_run(cp, q, k, v, go, scale, r, lengths, cu, masks):
-    """Every CP rank's ``_CudnnQSAContextParallel`` in one process. The gathered keys are shared
+def _cp_attention_run(cp, q, k, v, go, scale, r, lengths, cu, masks, flex=False):
+    """Every CP rank's ``_CudnnQSAContextParallel`` (or, with ``flex``, ``_flex_cp_qsa_attention``)
+    in one process. The gathered keys are shared
     leaves, so their gradient is the sum over ranks (what ``CPLayout.gather``'s reduce-scatter
     hands each owner). Returns global-order out / dq / dk / dv and whether some pair had empty rows."""
     from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp.context_parallel import (
@@ -335,6 +336,7 @@ def _cp_attention_run(cp, q, k, v, go, scale, r, lengths, cu, masks):
         QSASequenceSelection,
         _CPPairs,
         _CudnnQSAContextParallel,
+        _flex_cp_qsa_attention,
     )
 
     all_pos = torch.cat([cp_global_positions(cu, i, cp) for i in range(cp)])
@@ -352,13 +354,16 @@ def _cp_attention_run(cp, q, k, v, go, scale, r, lengths, cu, masks):
             lo, nl = start // cp, n // cp
             seqs.append(QSASequenceSelection(lo, nl, None if m is None else m[pos[lo : lo + nl] - start]))
         selection = QSASelection(seqs, r, cp_layout=layout)
-        pairs = _CPPairs(selection, q.device)
-        for half in range(2):
-            for j in range(pairs.chunk_index(half) + 1):
-                meta, empty = pairs.metadata(half, j)
-                empty_rows |= meta is not None and bool(empty.any())
         q_local = q[pos].detach().clone().requires_grad_()
-        out_local = _CudnnQSAContextParallel.apply(q_local, k_all, v_all, scale, selection)
+        if flex:
+            out_local = _flex_cp_qsa_attention(q_local, k_all, v_all, selection, scale)
+        else:
+            pairs = _CPPairs(selection, q.device)
+            for half in range(2):
+                for j in range(pairs.chunk_index(half) + 1):
+                    meta, empty = pairs.metadata(half, j)
+                    empty_rows |= meta is not None and bool(empty.any())
+            out_local = _CudnnQSAContextParallel.apply(q_local, k_all, v_all, scale, selection)
         (out_local.float() * go[pos]).sum().backward()
         out[pos], dq[pos] = out_local.detach().float(), q_local.grad.float()
     return out, dq, k_all.grad.float(), v_all.grad.float(), empty_rows
@@ -435,6 +440,39 @@ def test_cp_qsa_attention_cudnn_matches_cp1():
     cp1 = (out1.detach().float(), q1.grad.float(), k1.grad.float(), v1.grad.float())
 
     for name, x, b, c in zip(("out", "dq", "dk", "dv"), got[:4], cp1, ref):
+        err_cp, err_cp1 = ((x - c).norm() / c.norm()).item(), ((b - c).norm() / c.norm()).item()
+        print(f"{name}: CP{cp} rel err {err_cp:.2e}, CP1 rel err {err_cp1:.2e}")
+        assert err_cp <= 2 * err_cp1 + 1e-3, f"{name}: CP{cp} {err_cp:.2e} vs CP1 {err_cp1:.2e}"
+
+
+@pytest.mark.parametrize("cp", [2, 4])
+@pytest.mark.parametrize("heads", [(16, 2), (24, 2)], ids=["qwen4_heads", "qwen3.8_heads"])
+def test_cp_qsa_attention_flex_matches_cp1(cp, heads, monkeypatch):
+    """``_flex_cp_qsa_attention`` (the CP path without cuDNN QSA, e.g. on Hopper; bf16, CUDA): each
+    of out / dq / dk / dv is as close to an fp32 reference as the CP=1 FlexAttention path is."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device")
+    from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp import modules
+
+    monkeypatch.setattr(modules, "_QSA_CUDNN", False)
+    (hq, hkv), d = heads, 256
+    r, lengths, cu, masks = _cp_attention_case(cp, 4, "cuda")
+    total = int(cu[-1])
+    torch.manual_seed(2)
+    q, k, v = (torch.randn(total, h, d, device="cuda", dtype=torch.bfloat16) for h in (hq, hkv, hkv))
+    go = torch.randn(total, hq, d, device="cuda")
+    scale = d**-0.5
+    ref = _dense_reference(q, k, v, go, scale, r, lengths, cu, masks)
+    got = _cp_attention_run(cp, q, k, v, go, scale, r, lengths, cu, masks, flex=True)
+
+    seqs = [modules.QSASequenceSelection(s, n, m) for s, n, m in zip(cu[:-1].tolist(), lengths, masks)]
+    q1, k1, v1 = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    out1 = modules.qsa_sparse_attention(q1, k1, v1, modules.QSASelection(seqs, r), scale).reshape(total, hq, d)
+    (out1.float() * go).sum().backward()
+    cp1 = (out1.detach().float(), q1.grad.float(), k1.grad.float(), v1.grad.float())
+
+    for name, x, b, c in zip(("out", "dq", "dk", "dv"), got[:4], cp1, ref):
+        x = x.reshape(c.shape)
         err_cp, err_cp1 = ((x - c).norm() / c.norm()).item(), ((b - c).norm() / c.norm()).item()
         print(f"{name}: CP{cp} rel err {err_cp:.2e}, CP1 rel err {err_cp1:.2e}")
         assert err_cp <= 2 * err_cp1 + 1e-3, f"{name}: CP{cp} {err_cp:.2e} vs CP1 {err_cp1:.2e}"
