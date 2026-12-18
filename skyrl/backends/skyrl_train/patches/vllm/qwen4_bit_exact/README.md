@@ -50,6 +50,27 @@ GPU and 145 GB on the engine GPU.
 Full fine-tuning of the 40-layer model does not fit one B200 at TP = EP = 1: Megatron's parameter and gradient
 buffers alone need more than 180 GB.
 
+### LoRA (4-layer slice, rank 16, 4 training steps, entropy bonus so that the adapter moves)
+
+| mode | trainer vs engine, bit mismatches per step |
+|---|---|
+| merged (`merge_lora=true`, all-linear targets incl. routed experts) | 0 / 16,384, 0 / 16,370, 0 / 16,384, 0 / 16,130 |
+| per request (`merge_lora=false`, in-memory adapter sync) | 0 / 16,384, 0 / 16,384, 0 / 16,384, 0 / 16,124 |
+
+Per-request mode needs the engine's wrappers limited to the adapted modules
+(`engine_init_kwargs.lora_target_modules`: `q_proj k_proj v_proj o_proj in_proj_qkv in_proj_z in_proj_b in_proj_a
+out_proj gate_proj up_proj down_proj`) and no adapter on the routed experts (trainer targets: `linear_qkv linear_proj
+in_proj out_proj *.shared_experts.linear_fc1 *.shared_experts.linear_fc2`). With that list the MoE stays on
+`TrtLlmBf16ExpertsMonolithic`, and on the engine alone (random rank-16 adapters, 64 sequences):
+
+- adapter requests, base requests and a mixed batch each give 0 mismatches (decode vs prefill, concurrency 1 vs 32);
+- requests in a mixed batch have the bits they have in a batch of their own kind;
+- base requests have the bits of an engine started without LoRA.
+
+With `experts` in `lora_target_modules` the MoE moves to `TritonExperts` with `FusedMoEWithLoRA`. That engine is
+also self-consistent (0 mismatches), but its base path differs from the engine without LoRA, and the trainer does
+not mirror it.
+
 ## Source
 
 - https://github.com/vllm-project/zero-mismatch-rl, branch `vllm/qwen4-35b-a3b`, commit `6ec3346961`

@@ -85,10 +85,14 @@ comes from a PyTorch reference of the same math. No model uses them yet.
   that skip the old-logprob forward (for example `dppo`) do not emit it: check that
   `minibatch_rollout_logprobs_abs_diff_max` is 0, or run with `policy_loss_type=regular`. GPU results are in
   `patches/vllm/qwen4_bit_exact/README.md`.
-- Qwen4 bit-exact with LoRA: the layers run on merged weights. `bit_exact.py` merges each adapter into its base
-  weight with the arithmetic of megatron-bridge's export (`_merge_single_adapter_weight`; for GDN `in_proj` the
-  fused delta in the adapter dtype, split, then added), so `lora_config.merge_lora=true` is required. Not
-  supported: adapter-only sync, router adapters, `experts_shared_outer_loras`.
+- Qwen4 bit-exact with LoRA follows `lora_config.merge_lora`. Merged: `bit_exact.py` merges each adapter into its
+  base weight with the arithmetic of megatron-bridge's export (`_merge_single_adapter_weight`; for GDN `in_proj` the
+  fused delta in the adapter dtype, split, then added). Per request (`merge_lora=false`): each adapted projection
+  runs vLLM's base GEMM and LoRA add (`qwen4_ops` `lora=` arguments, `VLLMLoRAKernel`); the engines need
+  `engine_init_kwargs.lora_target_modules` limited to the adapted modules, and the routed experts cannot carry an
+  adapter (use an explicit `lora.target_modules` list with `*.shared_experts.linear_fc1/2`; megatron-bridge rejects
+  `exclude_modules` next to targets). Recipe: `examples/train/qwen4/run_gsm8k_qwen4_bit_exact_1gpu.sh` with
+  `LORA=1`. Not supported: router adapters, `experts_shared_outer_loras`.
 - `vjp.py`: `kernel_forward_reference_backward(kernel_op, reference_op, inputs)`, the autograd node. The
   reference runs in `backward` only, on the inputs that need a gradient.
 - `linear.py`: `bit_exact_linear` and `bit_exact_lora_linear`. The LoRA linear follows vLLM's order: base GEMM

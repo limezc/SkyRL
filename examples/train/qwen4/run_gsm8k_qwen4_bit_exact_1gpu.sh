@@ -1,7 +1,8 @@
 #!/bin/bash
 set -x
 
-# Bit-exact rollout/trainer logprobs for Qwen4 (qwen4_moe) with Megatron, full fine-tuning, one B200.
+# Bit-exact rollout/trainer logprobs for Qwen4 (qwen4_moe) with Megatron on one B200: full fine-tuning, or
+# per-request LoRA with LORA=1 (adapters on the GDN and attention projections and the shared expert).
 #
 # The trainer runs every layer on the rollout engine's kernels, and
 # `policy/rollout_train_logprobs_bit_mismatches` is 0 at every step. Measured on the 4-layer slice
@@ -21,6 +22,20 @@ set -x
 
 export VLLM_BATCH_INVARIANT=1
 ENGINE_INIT_KWARGS='{"max_model_len": 2048, "kv_cache_dtype": "nvfp4", "attention_config": {"indexer_kv_dtype": "fp8"}}'
+
+LORA_ARGS=()
+if [ "${LORA:-0}" = "1" ]; then
+  # The engines wrap only the adapted modules: with the routed experts wrapped, vLLM leaves the bit-exact MoE kernel.
+  ENGINE_INIT_KWARGS='{"max_model_len": 2048, "kv_cache_dtype": "nvfp4", "attention_config": {"indexer_kv_dtype": "fp8"}, "lora_target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj", "gate_proj", "up_proj", "down_proj"]}'
+  LORA_ARGS=(
+    trainer.policy.model.lora.rank=16
+    trainer.policy.model.lora.alpha=16
+    trainer.policy.model.lora.sync_mode=memory
+    "trainer.policy.model.lora.target_modules=[linear_qkv,linear_proj,in_proj,out_proj,'*.shared_experts.linear_fc1','*.shared_experts.linear_fc2']"
+    trainer.policy.megatron_config.lora_config.merge_lora=false
+    trainer.policy.optimizer_config.lr=1e-4
+  )
+fi
 
 python -m skyrl.train.entrypoints.main_base \
   data.train_data="['$DATA_DIR/train.parquet']" \
@@ -78,4 +93,5 @@ python -m skyrl.train.entrypoints.main_base \
   trainer.logger=console \
   trainer.project_name=qwen4_bit_exact \
   trainer.run_name=qwen4_bit_exact_gsm8k \
+  "${LORA_ARGS[@]}" \
   "$@"
