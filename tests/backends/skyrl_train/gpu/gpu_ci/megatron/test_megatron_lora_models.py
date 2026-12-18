@@ -48,6 +48,7 @@ from tests.backends.skyrl_train.gpu.gpu_ci.megatron.megatron_tiny_models.create_
 from tests.backends.skyrl_train.gpu.gpu_ci.megatron.test_megatron_models import (
     BEAM_TINY,
     MAX_GENERATE_LENGTH,
+    QWEN4_4LAYER,
     QWEN38_4LAYER,
     _engine_overrides_for_model,
     _extra_env_vars_for_model,
@@ -280,6 +281,22 @@ async def _sync_weights(policy, client, cfg, label: str):
             "disk",
             id="qwen3.8-flash-next-4layer_h100_tp2_ep4_adapter",
             marks=pytest.mark.h100,
+        ),
+        # Qwen4 (qwen4_moe) 4-layer slice on B200, same mesh and adapter coverage as the Qwen3.8 rows.
+        pytest.param(
+            1,
+            1,
+            1,
+            4,
+            1,
+            4,
+            4,
+            QWEN4_4LAYER,
+            1e-1,
+            False,
+            "disk",
+            id="qwen4-35b-a3b-4layer_b200_ep4_adapter",
+            marks=pytest.mark.b200,
         ),
     ],
 )

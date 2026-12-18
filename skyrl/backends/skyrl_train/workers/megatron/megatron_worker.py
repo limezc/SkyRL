@@ -390,10 +390,10 @@ class MegatronWorker:
                 "generator.inference_engine.language_model_only=true "
                 "(the vision tower stays frozen in the inference engine)."
             )
-        if self.is_vlm and getattr(hf_config_original, "model_type", None) == "qwen4_exp":
-            # Qwen4ExpBridge only builds the language model (see patches/megatron/qwen4_exp).
+        if self.is_vlm and getattr(hf_config_original, "model_type", None) in ("qwen4_exp", "qwen4_moe"):
+            # Qwen4ExpBridge / Qwen4MoeBridge only build the language model (see patches/megatron/qwen4_exp).
             raise ValueError(
-                "Qwen3.8-Flash-Next (qwen4_exp) is supported text-only on the Megatron backend: "
+                "Qwen3.8-Flash-Next (qwen4_exp) and Qwen4 (qwen4_moe) are supported text-only on the Megatron backend: "
                 "set trainer.policy.language_model_only=true and "
                 "generator.inference_engine.language_model_only=true."
             )
