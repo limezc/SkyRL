@@ -56,7 +56,10 @@ def build_beam_lora_class():
 
         def process_weights_after_loading(self) -> None:
             if not self._skyrl_lora_enabled:
-                super().process_weights_after_loading()
+                # vLLM 0.35's BeamForCausalLM has no process_weights_after_loading of its own.
+                parent = getattr(super(), "process_weights_after_loading", None)
+                if parent is not None:
+                    parent()
                 return
             for module in self.model.modules():
                 if isinstance(module, BeamAttention):

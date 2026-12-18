@@ -224,6 +224,15 @@ def _patch_mla_kv_b_proj_lora() -> bool:
 
     if getattr(MLAAttention, "_skyrl_kv_b_proj_lora_patched", False):
         return True
+    try:
+        # vLLM 0.35 ships this fix: LoRA wraps MLA's kv_b_proj in MLAKVBProjWithLoRA, and the
+        # absorbed query/value BMMs call its apply_mla_absorbed_kv_b_lora. Patching on top of
+        # that would add the adapter twice.
+        from vllm.lora.layers.custom_layer import MLAKVBProjWithLoRA  # noqa: F401
+
+        return False
+    except ImportError:
+        pass
 
     MLAAttention._apply_lora_projection = _apply_lora_projection
 

@@ -80,7 +80,9 @@ class TestBeamLoRA:
 
     def test_without_lora_vllm_decides(self, monkeypatch):
         calls = []
-        monkeypatch.setattr(self.base_cls, "process_weights_after_loading", lambda self: calls.append(self))
+        monkeypatch.setattr(
+            self.base_cls, "process_weights_after_loading", lambda self: calls.append(self), raising=False
+        )
         model = self._model(lora_enabled=False, attention_modules=[self._attention()])
         model.process_weights_after_loading()
         assert calls == [model]

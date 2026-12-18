@@ -30,11 +30,14 @@ def apply_pp_kv_cache_projection_patch() -> bool:
     if _PATCHED:
         return False
     try:
-        from vllm.v1.worker import gpu_model_runner
         from vllm.v1.worker import utils as worker_utils
         from vllm.v1.worker.gpu import attn_utils
     except ImportError:
         return False
+    try:
+        from vllm.v1.worker import gpu_model_runner
+    except ImportError:  # vLLM 0.35 removed the V1 runner
+        gpu_model_runner = None
     original = worker_utils.allocate_kv_cache
 
     @functools.wraps(original)
@@ -46,7 +49,7 @@ def apply_pp_kv_cache_projection_patch() -> bool:
         return original(kv_cache_config, *args, **kwargs)
 
     for module in (worker_utils, attn_utils, gpu_model_runner):
-        if getattr(module, "allocate_kv_cache", None) is original:
+        if module is not None and getattr(module, "allocate_kv_cache", None) is original:
             module.allocate_kv_cache = allocate_kv_cache
     _PATCHED = True
     logger.info("Patched vLLM allocate_kv_cache to skip KV cache tensors of layers on other PP stages")

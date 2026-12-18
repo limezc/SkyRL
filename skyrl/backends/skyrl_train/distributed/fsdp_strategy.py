@@ -17,7 +17,7 @@ from loguru import logger
 from packaging import version
 from torch import distributed as dist
 from torch import optim
-from transformers.trainer import get_scheduler
+from transformers.optimization import get_scheduler
 
 from skyrl.backends.skyrl_train.distributed.fsdp_utils import (
     CPUOffloadPolicy,

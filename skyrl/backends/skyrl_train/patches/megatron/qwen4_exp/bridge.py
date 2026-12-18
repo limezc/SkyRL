@@ -45,6 +45,7 @@ _PLE = (
     "conv1d.weight",
 )
 _INDEXER = ("index_qk_proj.weight", "q_layernorm.weight", "k_layernorm.weight")
+_QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
 # Qwen3.5 mappings that do not exist in Qwen4Exp (no pre-norms, no final norm).
 _DROPPED_MEGATRON_PARAMS = (
     "decoder.final_layernorm.weight",
@@ -78,12 +79,10 @@ class Qwen4ExpBridge(MegatronModelBridge):
         text = hf_config.text_config
         provider = super().provider_bridge(hf_pretrained)
 
-        # transformers renames the dense-indexed attention layers to ``qwen_sparse_attention`` on
-        # load; megatron-bridge's Qwen3.5 helpers only know ``full_attention``.
+        # transformers renames the dense-indexed attention layers on load (``qwen_sparse_attention``,
+        # ``indexed_attention`` from 5.18); megatron-bridge's Qwen3.5 helpers only know ``full_attention``.
         qwen35_text = copy.copy(text)
-        qwen35_text.layer_types = [
-            "full_attention" if t == "qwen_sparse_attention" else t for t in (text.layer_types or [])
-        ]
+        qwen35_text.layer_types = ["full_attention" if t in _QSA_LAYER_TYPES else t for t in (text.layer_types or [])]
         for name, value in {
             **_qwen35_common_config_kwargs(qwen35_text),
             **_qwen35_moe_config_kwargs(qwen35_text),

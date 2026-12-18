@@ -278,6 +278,29 @@ def test_ipc_engine_lora_round_releases_packed_buffer_mapping(monkeypatch):
     vllm_config = SimpleNamespace(parallel_config=None, model_config=None, lora_config=object())
     engine = get_skyrl_ipc_engine()(None, vllm_config, torch.device("cpu"), _FakeModel([]))
     engine.skyrl_set_lora_receive_target(build_lora_receive_target("t", {}, {}))
+    if hasattr(engine, "_packed_consumer"):
+        # vLLM >= 0.35: the packed transfer goes through a consumer opened at start and closed at finish.
+        import vllm.distributed.weight_transfer.packed_tensor as packed_tensor
+
+        closed = []
+
+        class _Consumer:
+            def __init__(self, device_index, gpu_uuid):
+                pass
+
+            def close(self):
+                closed.append(self)
+
+        monkeypatch.setattr(packed_tensor, "PackedIpcConsumer", _Consumer)
+        monkeypatch.setattr(engine, "_local_gpu", lambda: ("gpu", 0))
+        engine.packed = True
+        engine.start_weight_update()
+        consumer = engine._packed_consumer
+        assert isinstance(consumer, _Consumer)  # receive_weights asserts on it
+        engine._skyrl_lora_staged["a"] = torch.ones(1)
+        engine.finish_weight_update()
+        assert engine._packed_consumer is None and closed == [consumer]
+        return
     engine.start_weight_update()
     # What ``packed_ipc_consumer`` does with each chunk of a packed transfer.
     engine._packed_importer.rebuild(["handle"])

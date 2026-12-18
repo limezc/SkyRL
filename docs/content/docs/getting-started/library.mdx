@@ -49,13 +49,13 @@ flashinfer-jit-cache-sm121a = { index = "flashinfer-cu130" }
 
 [tool.uv]
 override-dependencies = [
-    # FA4 needs apache-tvm-ffi 0.1.12; vLLM 0.33 pins 0.1.11.
+    # FA4 needs apache-tvm-ffi 0.1.12; vLLM 0.35 pins 0.1.11.
     "tilelang==0.1.13",
     "apache-tvm-ffi==0.1.12",
     "nvidia-cutlass-dsl[cu13]==4.8.0",
     "quack-kernels[cu13]==0.6.5",
-    "flashinfer-jit-cache-sm110a==0.7.2.post1; platform_machine == 'aarch64'",
-    "flashinfer-jit-cache-sm121a==0.7.2.post1; platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm110a==0.7.6.post1; platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm121a==0.7.6.post1; platform_machine == 'aarch64'",
 ]
 
 [[tool.uv.index]]

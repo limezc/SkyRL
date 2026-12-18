@@ -491,3 +491,27 @@ class TestGetPDCLIArgs:
         args = Namespace()
         with pytest.raises(ValueError, match="kv_transfer_config must be set when enable_pd=True"):
             get_pd_cli_args(args, role="decode")
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize(
+    "model_type, expected",
+    [("qwen4_moe", ["*.ple.ple_embedding.*"]), ("qwen4_exp", ["*.ple.ple_embedding.*"]), ("qwen3", [])],
+)
+def test_frozen_params_are_preserved_across_sleep(model_type, expected, monkeypatch):
+    """Qwen4's frozen PLE table is kept across level-2 sleep and left out of the reload check."""
+    import transformers
+    import vllm.platforms
+    from vllm.platforms.interface import UnspecifiedPlatform
+
+    monkeypatch.setattr(vllm.platforms, "_current_platform", UnspecifiedPlatform())
+    monkeypatch.setattr(
+        transformers.AutoConfig, "from_pretrained", lambda *_a, **_kw: SimpleNamespace(model_type=model_type)
+    )
+    cfg = SkyRLTrainConfig()
+    args = build_vllm_cli_args(cfg)
+    assert list(args.sleep_preserve_parameter_names or []) == expected
+
+    # A user's engine_init_kwargs still win.
+    cfg.generator.inference_engine.engine_init_kwargs = {"sleep_preserve_parameter_names": ["x.*"]}
+    assert build_vllm_cli_args(cfg).sleep_preserve_parameter_names == ["x.*"]

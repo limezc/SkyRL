@@ -272,6 +272,7 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
             # No layerwise reload: an adapter update never writes to the base
             # model's parameters, so there is nothing to reload.
             self.skyrl_begin_lora_update()
+            self.skyrl_open_receive_transport()
             return
         skyrl_before_weight_update()
         # A round that failed part-way must not leak its partial stacked NVFP4 layers into this one.
@@ -295,6 +296,11 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
             last = getattr(self, "_last_update_info", None)
             if last is not None:
                 last.clear()
+
+    def skyrl_open_receive_transport(self) -> None:
+        """Open what vLLM's ``start_weight_update`` opens for the transfer itself, for an adapter round,
+        which skips it (and its layerwise reload). No-op for transports with nothing to open.
+        """
 
     def skyrl_release_receive_buffers(self) -> None:
         """Release receive buffers the vLLM engine holds until the end of a round.
@@ -345,10 +351,27 @@ def _build_skyrl_ipc_engine() -> type:
     class SkyrlIPCWeightTransferEngine(SkyrlReceiveLifecycleMixin, IPCWeightTransferEngine):
         """vLLM's CUDA IPC receive engine plus SkyRL receive targets."""
 
+        def skyrl_open_receive_transport(self) -> None:
+            # vLLM >= 0.35 receives a packed transfer through a consumer that its
+            # ``start_weight_update`` creates (and ``receive_weights`` asserts on).
+            if self.packed and hasattr(self, "_packed_consumer"):
+                from vllm.distributed.weight_transfer.packed_tensor import (
+                    PackedIpcConsumer,
+                )
+
+                gpu_uuid, device_index = self._local_gpu()
+                self._packed_consumer = PackedIpcConsumer(device_index, gpu_uuid)
+
         def skyrl_release_receive_buffers(self) -> None:
-            # The importer holds this worker's mapping of the trainer's packed
-            # IPC buffer. Closing it once per export releases the producer-side
-            # refcount, so the trainer's ``ipc_collect`` can free the buffer.
+            # The consumer (vLLM >= 0.35; the importer before) holds this worker's
+            # mapping of the trainer's packed IPC buffer. Closing it once per export
+            # releases the producer-side refcount, so the trainer's ``ipc_collect``
+            # can free the buffer.
+            if hasattr(self, "_packed_consumer"):
+                consumer, self._packed_consumer = self._packed_consumer, None
+                if consumer is not None:
+                    consumer.close()  # raises if the transfer was cut short
+                return
             self._packed_importer.close()
 
     return SkyrlIPCWeightTransferEngine
