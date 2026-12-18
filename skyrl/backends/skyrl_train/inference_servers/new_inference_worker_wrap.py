@@ -128,10 +128,9 @@ from skyrl.backends.skyrl_train.patches.vllm.patch_compile_cache_device_path imp
 
 apply_compile_cache_device_path_patch()
 
-# GLM-5.3-Flash LoRA: the pinned vLLM has no packed_modules_mapping for the model's fused
-# projections, and its merged-LoRA loader ignores the replicated_shard_ids that KDA's
-# in_proj_qkvbfg_a declares. Installed here for the same reason as the patch above: this
-# module is loaded in every worker process before model init.
+# GLM-5.3-Flash LoRA: the pinned vLLM prefills MLA through a kv_b_proj reference that LoRA wrapping
+# never replaces (vllm-project/vllm#56718). Installed here for the same reason as the patch above:
+# this module is loaded in every worker process before model init.
 from skyrl.backends.skyrl_train.patches.vllm.patch_glm5next_lora_packing import (  # noqa: E402
     apply_glm5next_lora_packing_patch,
 )
@@ -154,14 +153,6 @@ from skyrl.backends.skyrl_train.patches.vllm_kimi_k25_lora import (  # noqa: E40
 
 apply_kimi_k25_lora_patch()
 
-# Online fp8_per_block quantization hands the torch.compile'd per_block_cast_to_fp8 a vLLM
-# parameter subclass, which dynamo cannot trace (RecursionError on the first weight sync).
-from skyrl.backends.skyrl_train.patches.vllm.patch_per_block_fp8_param import (  # noqa: E402
-    apply_per_block_fp8_param_patch,
-)
-
-apply_per_block_fp8_param_patch()
-
 # Full-weight syncs go through vLLM's layerwise reload, which buffers each incoming tensor at
 # its unsharded size until the whole layer has arrived (~19 GiB per GLM-5.3 MoE layer on every
 # TP rank). Opt in to loading them into the local shard as they arrive instead.
@@ -181,22 +172,6 @@ from skyrl.backends.skyrl_train.patches.vllm.patch_routed_experts_pp_relay impor
 )
 
 apply_pp_relay_worker_patch()
-
-# DeepSeek-V4 under layerwise reload (weight sync): run the model-level finalize once per reload, as
-# vllm-project/vllm#64357 (open) does upstream. TODO: remove once the pinned vLLM includes it.
-from skyrl.backends.skyrl_train.patches.vllm.patch_deepseek_v4_reload import (  # noqa: E402
-    apply_deepseek_v4_reload_patch,
-)
-
-apply_deepseek_v4_reload_patch()
-
-# A PP stage with no layers of some KV cache group gets cache tensors for layers it does not own (DeepSeek-V4.1 at PP=2).
-# TODO: remove once the pinned vLLM includes vllm-project/vllm#60234 (on main, not in 0.33.0).
-from skyrl.backends.skyrl_train.patches.vllm.patch_pp_kv_cache_projection import (  # noqa: E402
-    apply_pp_kv_cache_projection_patch,
-)
-
-apply_pp_kv_cache_projection_patch()
 
 
 VLLM_NEW_INFERENCE_WORKER_EXTENSION_CLS = f"{__name__}.NewInferenceWorkerWrap"

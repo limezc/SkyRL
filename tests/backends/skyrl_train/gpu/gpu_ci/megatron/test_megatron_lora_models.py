@@ -88,7 +88,7 @@ GLM5_3_FLASH_LORA_TARGET_MODULES = [
     "o_proj",
 ]
 # vLLM-side names for the same modules: vLLM fuses KDA's q/k/v/b/f_a/g_a into in_proj_qkvbfg_a
-# and MLA's q_a/kv_a into fused_qkv_a_proj (see patches/vllm/patch_glm5next_lora_packing.py).
+# and MLA's q_a/kv_a into fused_qkv_a_proj (vLLM's Glm5NextForConditionalGeneration.packed_modules_mapping).
 # "experts" is required: passing lora_target_modules at all switches vLLM's MoE LoRA wrapping
 # from unrestricted to filtered, and an unwrapped MoE layer fails the profile run with
 # "LoRA context must be set" (vLLM picks the LoRA-aware expert kernel whenever LoRA is enabled).
@@ -227,8 +227,8 @@ async def _sync_weights(policy, client, cfg, label: str):
         ),
         # GLM-5.3-Flash 4-layer slice (2 KDA + 2 NoPE-MLA/DSA layers, 288-expert MoE, mHC), same
         # mesh as its row in test_megatron_models.py. Adapter sync covers vLLM booting with
-        # enable_lora on glm5_next, the packed-module mapping and kv_b_proj decode patches in
-        # patch_glm5next_lora_packing, KDA's non-contiguous f_a/g_a through lora_shrink, and the
+        # enable_lora on glm5_next, vLLM's packed-module mapping and kv_b_proj decode adapter, the
+        # prefill patch in patch_glm5next_lora_packing, KDA's non-contiguous f_a/g_a through lora_shrink, and the
         # per-expert adapter export and hot-load. Measured values per megatron-core /
         # Megatron-Bridge / vLLM pin: "Reference values" in patches/megatron/README.md.
         pytest.param(

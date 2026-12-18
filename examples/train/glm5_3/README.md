@@ -22,11 +22,12 @@ and does not fit a B200; FP8 is ~89 GiB/GPU. No `fp8_weight_sync_mode`.
   layer arrived: ~19 GiB per GLM-5.3 MoE layer on every TP rank. The patch loads each tensor into
   the materialized local shard as it arrives. Bitwise-identical to stock over repeated reloads
   (TP1 A/B); at TP8 it took vLLM's sync-time peak from ~122 to ~102 GiB/GPU.
-- `patches/vllm/patch_per_block_fp8_param.py` — `quantization=fp8_per_block` crashed on the
-  first sync (`InternalTorchDynamoError: RecursionError`): the torch.compile'd
-  `per_block_cast_to_fp8` was handed a vLLM parameter subclass. The patch passes `.data`.
-- Both are installed from `inference_servers/new_inference_worker_wrap.py`. The eager-reload patch
-  is opt-in (`SKYRL_VLLM_EAGER_LAYERWISE_RELOAD=1`, which both recipes set); the FP8 one is always on.
+- `quantization=fp8_per_block` crashed on the first sync up to vLLM 0.33
+  (`InternalTorchDynamoError: RecursionError`): the torch.compile'd `per_block_cast_to_fp8` was
+  handed a vLLM parameter subclass. vLLM 0.35.0 removed that subclass's `__torch_function__`, so
+  SkyRL no longer patches it.
+- The eager-reload patch is installed from `inference_servers/new_inference_worker_wrap.py`. It
+  is opt-in (`SKYRL_VLLM_EAGER_LAYERWISE_RELOAD=1`, which both recipes set).
 - R3 on the FlashInfer TRT-LLM FP8 MoE kernel needs vllm-project/vllm#59455 (fixes #59449), which
   ships in vLLM 0.32.0. This branch carried it as `patch_routed_experts_rebind` while it was on
   vLLM 0.30: the routed-experts capture callback was bound once at startup and lost when a weight

@@ -15,7 +15,7 @@ TODO: remove once the pinned vLLM's own V4.1 class covers all three reasons, the
 - LoRA on the vision-language class: vllm-project/vllm#57245 (open; also adapts the compressor and grouped
   output projections, which the text class's LoRA leaves out);
 - layerwise reload: vllm-project/vllm#64357 (open; drops the VL wrappers' finalize-during-load workaround and runs
-  the model-level hook once per reload, the same fix patch_deepseek_v4_reload.py backports).
+  the model-level hook once per reload; in vLLM 0.35.0).
 Check that the pinned ``vl_model.py`` class lists ``SupportsLoRA`` and no longer sets
 ``finalizes_weights_during_load``, then drop this module, its entry point in ``pyproject.toml`` and
 ``SKYRL_DEEPSEEK_V41_TEXT_ONLY``, and re-run the V4.1 roundtrip test with weight sync plus a LoRA step.
