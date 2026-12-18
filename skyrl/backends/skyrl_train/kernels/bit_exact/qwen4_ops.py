@@ -1027,6 +1027,7 @@ def moe_reference(
     *,
     top_k: int,
     lora: Optional[Mapping[str, LoRAFactors]] = None,
+    experts: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """HF ``Qwen4ExpTextSparseMoeBlock``, unmerged: ``(routed, shared, shared_gate)``.
 
@@ -1034,6 +1035,9 @@ def moe_reference(
 
     The routing weights are the softmax over the ``top_k`` router logits. ``w_gate_up``: ``[E, 2 * I, C]`` with
     the gate rows first; ``w_down``: ``[E, C, I]``.
+
+    ``experts``: ``[T, top_k]`` expert ids to route to instead of this function's own top-k (the selection is
+    straight-through). A row with a negative id uses its own top-k.
     """
     lora = lora or {}
     t, hidden = x.shape
@@ -1044,7 +1048,14 @@ def moe_reference(
     shared = lora_linear_reference(shared_act, w_shared_down, lora.get("shared_down"))
     shared_gate = F.linear(x.float(), w_shared_expert_gate.float()).to(x.dtype)
 
-    values, experts = torch.topk(F.linear(x, w_router).float(), k=top_k, dim=-1)
+    logits = F.linear(x, w_router).float()
+    values, own_experts = torch.topk(logits, k=top_k, dim=-1)
+    if experts is None:
+        experts = own_experts
+    else:
+        experts = experts.long()
+        experts = torch.where((experts >= 0).all(dim=-1, keepdim=True), experts, own_experts)
+        values = logits.gather(-1, experts)
     weights = torch.softmax(values, dim=-1).flatten()
     tokens = torch.arange(t, device=x.device)[:, None].expand(t, top_k).flatten()
     order = torch.argsort(experts.flatten())
@@ -1106,9 +1117,14 @@ def moe_op(
     num_experts, intermediate_size = w_down.shape[0], w_down.shape[-1]
     activation = activation_to_flashinfer_int(MoEActivation.SILU)
     plan = _LoRAPlan(lora, lora_kernel, max_lora_rank)
+    # The experts the kernel routed each token to. The reference routes to the same ones: its own top-k can
+    # differ at the cutoff, because it computes the router logits with another GEMM and breaks ties its own way.
+    selected_experts = []
 
     def kernel(inp, wr, w13, w2, wsg, wsu, wsd, wseg, *factors):
         adapters = plan.unpack(factors)
+        selected = torch.full((inp.shape[0], top_k), -1, dtype=torch.int16, device=inp.device)
+        selected_experts[:] = [selected]
         gate_up = plan.linear(inp, torch.cat([wsg, wsu], dim=0), adapters.get("shared_gate_up"))
         shared_act = gate_up.new_empty(gate_up.shape[:-1] + (gate_up.shape[-1] // 2,))
         torch.ops._C.silu_and_mul(shared_act, gate_up)
@@ -1139,6 +1155,7 @@ def moe_op(
                 routing_method_type=RoutingMethodType.Renormalize,
                 activation_type=activation,
                 tune_max_num_tokens=16384,
+                routing_replay_out=selected,
                 do_finalize=False,
             ),
             do_finalize=False,
@@ -1151,7 +1168,19 @@ def moe_op(
         return routed, shared, shared_gate
 
     def reference(inp, wr, w13, w2, wsg, wsu, wsd, wseg, *factors):
-        return moe_reference(inp, wr, w13, w2, wsg, wsu, wsd, wseg, top_k=top_k, lora=plan.unpack(factors))
+        return moe_reference(
+            inp,
+            wr,
+            w13,
+            w2,
+            wsg,
+            wsu,
+            wsd,
+            wseg,
+            top_k=top_k,
+            lora=plan.unpack(factors),
+            experts=selected_experts[0] if selected_experts else None,
+        )
 
     return kernel_forward_reference_backward(
         kernel,

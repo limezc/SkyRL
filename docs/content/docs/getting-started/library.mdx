@@ -17,6 +17,7 @@ SkyRL builds against CUDA 13 and torch 2.14. It takes these packages from outsid
 | `flashinfer-cubin` | flashinfer's CUDA-agnostic index |
 | `causal-conv1d`, `mamba-ssm`, `transformer-engine`, `transformer-engine-cu13`, `transformer-engine-torch` | Astral's `cu130` index |
 | `flash-attn`, `flash-attn-4`, `flash-mla`, `fast-hadamard-transform` | SkyRL's prebuilt wheels on GitHub releases |
+| `vllm` | vLLM's wheel server (`wheels.vllm.ai`), one wheel URL per CPU architecture. The pinned vLLM is a release candidate that is not on PyPI. |
 
 **flashinfer's per-arch packages.** `flashinfer-jit-cache` is a metadata-only package. It depends on one `flashinfer-jit-cache-sm*` package per GPU architecture, and those are published only on flashinfer's `cu130` index.
 
@@ -32,6 +33,9 @@ each one's `[tool.uv.index]` and `[tool.uv.sources]` entries from SkyRL's `pypro
 uv applies `[tool.uv.sources]` only to packages your project lists directly. A source entry for a package that arrives
 as a transitive dependency is ignored, and with an `explicit = true` index the package then fails to resolve. So each
 package you give a source must also appear in your `dependencies`, including every `flashinfer-jit-cache-sm*` package.
+
+The `fsdp` and `megatron` extras require the pinned `vllm`, so add `vllm` to your `dependencies` and copy its two
+wheel URLs from `[tool.uv.sources]`. Without them the install fails, because PyPI does not have that version.
 
 ## Option B: Git
 

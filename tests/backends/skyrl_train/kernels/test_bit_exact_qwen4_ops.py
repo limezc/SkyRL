@@ -192,6 +192,40 @@ def test_moe_reference_matches_hf():
     torch.testing.assert_close(ops._moe_block_output_reference(triple), ref(x[None])[0], rtol=1e-4, atol=1e-5)
 
 
+def test_moe_reference_routes_to_the_given_experts():
+    c = _hf_config(num_experts=8, num_experts_per_tok=3, moe_intermediate_size=32, shared_expert_intermediate_size=48)
+    ref = hf.Qwen4ExpTextSparseMoeBlock(c)
+    _randomize(ref)
+    x = torch.randn(11, H)
+    w_down = ref.experts.down_proj.detach().clone().requires_grad_()
+
+    def run(experts=None):
+        return ops.moe_reference(
+            x,
+            ref.gate.weight,
+            ref.experts.gate_up_proj,
+            w_down,
+            ref.shared_expert.gate_proj.weight,
+            ref.shared_expert.up_proj.weight,
+            ref.shared_expert.down_proj.weight,
+            ref.shared_expert_gate.weight,
+            top_k=c.num_experts_per_tok,
+            experts=experts,
+        )[0]
+
+    own = torch.topk(torch.nn.functional.linear(x, ref.gate.weight), k=c.num_experts_per_tok, dim=-1).indices
+    # The same experts in another order, and as int16 (the kernel's dtype), give the same output.
+    torch.testing.assert_close(run(own.flip(-1).to(torch.int16)), run(), rtol=1e-5, atol=1e-6)
+    # A row with a negative id keeps its own top-k.
+    marked = own.clone()
+    marked[3] = -1
+    torch.testing.assert_close(run(marked), run(), rtol=1e-5, atol=1e-6)
+    # Other experts: only those receive a gradient.
+    forced = torch.tensor([[5, 6, 7]]).expand(11, 3)
+    (grad,) = torch.autograd.grad(run(forced).sum(), w_down)
+    assert grad[:5].abs().sum() == 0 and all(grad[e].abs().sum() > 0 for e in (5, 6, 7))
+
+
 def _all_visible_blocks(lengths, compress_ratio):
     """Per query, every complete block at or before it (``-1`` padded)."""
     width = max(lengths) // compress_ratio
