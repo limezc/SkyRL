@@ -92,6 +92,7 @@ class Qwen4ExpBridge(MegatronModelBridge):
         provider.position_embedding_type = "rope"
         rope = getattr(text, "rope_parameters", None) or {}
         provider.rotary_base = rope.get("rope_theta", provider.rotary_base)
+        provider.qwen4_mrope_section = list(rope.get("mrope_section", provider.qwen4_mrope_section))
         provider.share_embeddings_and_output_weights = bool(getattr(hf_config, "tie_word_embeddings", False))
         provider.hetereogenous_dist_checkpoint = True
         provider.mtp_num_layers = None

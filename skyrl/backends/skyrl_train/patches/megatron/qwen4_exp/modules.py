@@ -118,6 +118,16 @@ class Qwen4ExpFinalMixer(Qwen4ExpGatedResidual):
 
     def __init__(self, config: TransformerConfig, hidden_size: int = None, eps: float = None, **kwargs):
         super().__init__(config, use_combine=False)
+        self.bit_exact = bool(getattr(config, "qwen4_bit_exact", False))
+
+    def forward(self, x: Tensor):
+        if self.bit_exact:
+            from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp.bit_exact import (
+                final_mixer_forward,
+            )
+
+            return final_mixer_forward(self, x)
+        return super().forward(x)
 
 
 class Qwen4ExpGatedDeltaNet(GatedDeltaNet):

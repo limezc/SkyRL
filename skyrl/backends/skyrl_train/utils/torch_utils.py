@@ -191,3 +191,8 @@ def safe_exp_delta(delta: torch.Tensor, clip: float = 20.0, out_dtype=None) -> t
     """
     y = torch.clamp(delta.to(torch.float32), -clip, clip).exp()
     return y.to(out_dtype or delta.dtype)
+
+
+def count_bit_mismatches(a: torch.Tensor, b: torch.Tensor) -> int:
+    """Number of positions where ``a`` and ``b`` differ as FP32 bit patterns (``-0.0 != 0.0``, ``nan == nan``)."""
+    return int((a.float().contiguous().view(torch.int32) != b.float().contiguous().view(torch.int32)).sum().item())

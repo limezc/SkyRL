@@ -505,6 +505,58 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
         return grads[: len(ctx.needs_input_grad)]
 
 
+def _vllm_bit_exact_logprobs(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    target: torch.Tensor,
+    vocab_start_index: int,
+    vocab_end_index: int,
+    chunk_size: int,
+    tp_group: torch.distributed.ProcessGroup,
+    active_mask: Optional[torch.Tensor],
+    compute_entropy: bool,
+    entropy_requires_grad: bool,
+    softcap: Optional[float],
+    temperature: float,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """``fused_lm_head_logprob_backend="vllm_bit_exact"``: the rollout engine's LM-head GEMM and logprob kernel.
+
+    ``hidden`` is ``[B, S, H]`` and ``target`` ``[B, S]``. Entropy, when requested, comes from the PyTorch math
+    on the same logits; only the logprobs are bit-exact.
+    """
+    from skyrl.backends.skyrl_train.kernels.bit_exact.qwen4_ops import (
+        token_logprobs_op,
+    )
+
+    if dist.is_initialized() and dist.get_world_size(tp_group) != 1:
+        raise NotImplementedError("fused_lm_head_logprob_backend='vllm_bit_exact' needs tensor_model_parallel_size=1.")
+    if softcap is not None:
+        raise NotImplementedError("fused_lm_head_logprob_backend='vllm_bit_exact' does not support a logit softcap.")
+    if vocab_start_index != 0 or vocab_end_index != weight.shape[0]:
+        raise ValueError(f"Expected the whole vocabulary, got rows [{vocab_start_index}, {vocab_end_index})")
+    batch, seq, hidden_size = hidden.shape
+    flat_hidden = hidden.reshape(-1, hidden_size)
+    flat_target = target.reshape(-1).long()
+    logprobs = token_logprobs_op(flat_hidden, weight, flat_target, temperature=temperature, chunk_size=chunk_size).view(
+        batch, seq
+    )
+    if active_mask is not None:
+        logprobs = logprobs.masked_fill(~active_mask.to(torch.bool), 0.0)
+    if not compute_entropy:
+        return logprobs
+
+    chunks = []
+    with torch.set_grad_enabled(entropy_requires_grad and torch.is_grad_enabled()):
+        for start in range(0, flat_hidden.shape[0], chunk_size):
+            logits = torch.nn.functional.linear(flat_hidden[start : start + chunk_size], weight).float() / temperature
+            log_p = torch.log_softmax(logits, dim=-1)
+            chunks.append(-(log_p.exp() * log_p).sum(dim=-1))
+    entropy = torch.cat(chunks).view(batch, seq)
+    if active_mask is not None:
+        entropy = entropy.masked_fill(~active_mask.to(torch.bool), 0.0)
+    return logprobs, entropy
+
+
 def _fused_lm_head_logprob_apply(
     backend: str,
     hidden: torch.Tensor,
@@ -532,6 +584,21 @@ def _fused_lm_head_logprob_apply(
     """
     if entropy_requires_grad and not compute_entropy:
         raise ValueError("entropy_requires_grad=True requires compute_entropy=True")
+    if backend == FusedLmHeadBackend.VLLM_BIT_EXACT:
+        return _vllm_bit_exact_logprobs(
+            hidden,
+            weight,
+            target,
+            vocab_start_index,
+            vocab_end_index,
+            chunk_size,
+            tp_group,
+            active_mask,
+            compute_entropy,
+            entropy_requires_grad,
+            softcap,
+            temperature,
+        )
     triton_backends = (FusedLmHeadBackend.TRITON, FusedLmHeadBackend.TRITON_BLOCK_SPARSE)
     if backend in triton_backends and softcap is not None:
         warnings.warn(
@@ -863,7 +930,7 @@ def from_parallel_hidden_to_logprobs(
     """
     if entropy_requires_grad and not return_entropy:
         raise ValueError("entropy_requires_grad=True requires return_entropy=True")
-    if temperature != 1.0 and softcap is None:
+    if temperature != 1.0 and softcap is None and fused_backend != FusedLmHeadBackend.VLLM_BIT_EXACT:
         lm_head_weight = lm_head_weight / temperature
     if active_mask is not None:
         expected_shape = (target.shape[0], target.shape[1] - 1)
@@ -1000,7 +1067,7 @@ def from_parallel_hidden_to_logprobs_packed_sequences(
     """
     if entropy_requires_grad and not return_entropy:
         raise ValueError("entropy_requires_grad=True requires return_entropy=True")
-    if temperature != 1.0 and softcap is None:
+    if temperature != 1.0 and softcap is None and fused_backend != FusedLmHeadBackend.VLLM_BIT_EXACT:
         lm_head_weight = lm_head_weight / temperature
     if active_mask is not None:
         if active_mask.shape != target.shape:

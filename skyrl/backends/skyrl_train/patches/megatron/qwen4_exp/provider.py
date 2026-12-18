@@ -50,8 +50,26 @@ class Qwen4ExpModelProvider(GPTModelProvider):
     # (``model.language_model.layers.<i>.ple.``); set by the bridge.
     qwen4_hf_path: Optional[str] = None
     qwen4_ple_hf_prefix: Optional[str] = None
+    # mRoPE sections of the attention's rotary dims (text tokens use one position for all three).
+    qwen4_mrope_section: List[int] = field(default_factory=lambda: [11, 11, 10])
+    # Run every layer on the rollout engine's kernels (``bit_exact.py``): trainer logprobs equal vLLM's bit
+    # for bit. Needs VLLM_BATCH_INVARIANT=1, the patched vLLM of ``patches/vllm/qwen4_bit_exact/`` and an
+    # SM100 GPU, at TP = CP = PP = EP = 1.
+    qwen4_bit_exact: bool = False
+    # Rows of the RoPE table of the bit-exact forward: the longest sequence it can run.
+    qwen4_bit_exact_max_positions: int = 262144
 
     def provide(self, pre_process=None, post_process=None, vp_stage=None):
+        if self.qwen4_bit_exact:
+            from skyrl.backends.skyrl_train.kernels.bit_exact.vllm_kernels import (
+                init_vllm_batch_invariance,
+            )
+            from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp.bit_exact import (
+                validate_config,
+            )
+
+            validate_config(self)
+            init_vllm_batch_invariance()
         if self.tensor_model_parallel_size > 1 and not self.sequence_parallel:
             # Without SP every TP rank would run the hyper-connections and PLE on all tokens.
             raise NotImplementedError("Qwen4Exp on Megatron needs sequence_parallel=True with TP > 1.")

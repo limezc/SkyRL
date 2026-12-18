@@ -48,7 +48,10 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     get_kl_controller,
 )
 from skyrl.backends.skyrl_train.utils.sample_support import SAMPLE_SUPPORT_FIELD
-from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
+from skyrl.backends.skyrl_train.utils.torch_utils import (
+    count_bit_mismatches,
+    masked_mean,
+)
 from skyrl.backends.skyrl_train.workers.worker import PPORayActorGroup
 from skyrl.backends.skyrl_train.workers.worker_dispatch import WorkerDispatch
 from skyrl.backends.skyrl_train.workers.worker_utils import reduce_metrics
@@ -1440,10 +1443,10 @@ class RayPPOTrainer:
         if training_input.get("rollout_logprobs", None) is not None and action_log_probs is not None:
             # Abs diff between rollout and forward-pass logprobs, over response tokens. When the
             # forward pass is skipped, the worker's `minibatch_rollout_logprobs_abs_diff_*` is used.
-            logprobs_diff = (
-                training_input["rollout_logprobs"][training_input["loss_mask"] > 0]
-                - action_log_probs[training_input["loss_mask"] > 0]
-            ).abs()
+            trained = training_input["loss_mask"] > 0
+            rollout_lp = training_input["rollout_logprobs"][trained].float()
+            train_lp = action_log_probs[trained].float()
+            logprobs_diff = (rollout_lp - train_lp).abs()
 
             # Guard: a batch with no trainable response tokens (loss_mask all zero, e.g. every
             # response dropped by overlong filtering) leaves logprobs_diff empty, and .max()/.min()
@@ -1459,6 +1462,9 @@ class RayPPOTrainer:
                         "policy/rollout_train_logprobs_abs_diff_min": logprobs_diff_min,
                         "policy/rollout_train_logprobs_abs_diff_mean": logprobs_diff_mean,
                         "policy/rollout_train_logprobs_abs_diff_std": logprobs_diff_std,
+                        # Trained tokens whose FP32 logprob differs from the rollout's in any bit.
+                        "policy/rollout_train_logprobs_bit_mismatches": count_bit_mismatches(rollout_lp, train_lp),
+                        "policy/rollout_train_logprobs_num_tokens": rollout_lp.numel(),
                     }
                 )
         return training_input

@@ -41,6 +41,7 @@ from torch import Tensor
 from skyrl.backends.skyrl_train.patches.megatron.mcore_ext.mhc_transformer_layer import (
     run_mlp,
 )
+from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp import bit_exact
 from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp.modules import (
     Qwen4ExpFinalMixer,
     Qwen4ExpGatedDeltaNet,
@@ -131,6 +132,9 @@ class Qwen4ExpTransformerLayer(TransformerLayer):
         padding_mask: Optional[Tensor] = None,
         **kwargs,
     ):
+        if self.config.qwen4_bit_exact:
+            output = bit_exact.layer_forward(self, hidden_states, packed_seq_params)
+            return make_viewless_tensor(inp=output, requires_grad=output.requires_grad, keep_graph=True), None
         if self.expand_input:
             hidden_states = hidden_states.repeat(1, 1, self.config.qwen4_hc_count)
         if self.ple is not None:
