@@ -6,7 +6,8 @@ are handed over already gathered, so no process group is needed and the timings 
 all-gather. A CP step is bounded by its slowest rank, so the summary reports the max over ranks.
 
 Backends: ``flex`` (FlexAttention, any CUDA GPU) and ``cudnn`` (split-K cuDNN QSA: Blackwell,
-cudnn-frontend >= 1.32, and only for 24Q/2KV or 12Q/1KV heads at head dim 256). ``--cp 1`` times
+cudnn-frontend >= 1.32, and only for 24Q/2KV, 12Q/1KV, 16Q/2KV or 8Q/1KV heads at head dim 256;
+the Qwen4 shapes need cudnn-frontend >= 1.35). ``--cp 1`` times
 the non-CP path of the same backend.
 
 The QSA selection is synthetic but deterministic (``--seed``): every query keeps its causally
@@ -15,7 +16,7 @@ random ``budget / 4`` of them (the indexer's top-k shape, not its locality; Flex
 128x128 tile only when no query in it selects any key in it, so scattered selections are its
 worst case). Runs on different GPUs with the same arguments time the same workload.
 
-    # Qwen3.8-Flash-Next heads (cuDNN-eligible on Blackwell), Qwen4-35B-A3B heads (Flex only):
+    # Qwen3.8-Flash-Next and Qwen4-35B-A3B heads (both cuDNN-eligible on Blackwell):
     uv run --isolated --extra megatron python examples/train/qwen3_8_flash_next/bench_qsa_cp_attention.py \
         --heads 24,2 --heads 16,2 --configs 32768:1 32768:2 131072:4 --backend flex [--backend cudnn]
 """
