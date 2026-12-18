@@ -169,3 +169,153 @@ def test_references_are_differentiable_for_every_weight():
     )
     grads = torch.autograd.grad(out.sum(), [x, *weights])
     assert all(g.isfinite().all() and g.abs().sum() > 0 for g in grads)
+
+
+def test_moe_reference_matches_hf():
+    c = _hf_config(num_experts=8, num_experts_per_tok=3, moe_intermediate_size=32, shared_expert_intermediate_size=48)
+    ref = hf.Qwen4ExpTextSparseMoeBlock(c)
+    _randomize(ref)
+    x = torch.randn(29, H)
+
+    triple = ops.moe_reference(
+        x,
+        ref.gate.weight,
+        ref.experts.gate_up_proj,
+        ref.experts.down_proj,
+        ref.shared_expert.gate_proj.weight,
+        ref.shared_expert.up_proj.weight,
+        ref.shared_expert.down_proj.weight,
+        ref.shared_expert_gate.weight,
+        top_k=c.num_experts_per_tok,
+    )
+    assert triple[2].shape == (29, 1)
+    torch.testing.assert_close(ops._moe_block_output_reference(triple), ref(x[None])[0], rtol=1e-4, atol=1e-5)
+
+
+def _all_visible_blocks(lengths, compress_ratio):
+    """Per query, every complete block at or before it (``-1`` padded)."""
+    width = max(lengths) // compress_ratio
+    rows = []
+    for n in lengths:
+        visible = (torch.arange(n) + 1) // compress_ratio
+        blocks = torch.arange(width).expand(n, width).clone()
+        blocks[blocks >= visible[:, None]] = -1
+        rows.append(blocks)
+    return torch.cat(rows).int()
+
+
+@pytest.mark.parametrize("compress_ratio", [4, 3])
+def test_sparse_attention_over_all_visible_blocks_equals_dense_attention(compress_ratio):
+    torch.manual_seed(0)
+    lengths = [41, 7, 2]
+    t, heads, kv_heads, d = sum(lengths), 4, 2, 16
+    q, k, v = torch.randn(t, heads, d), torch.randn(t, kv_heads, d), torch.randn(t, kv_heads, d)
+    cu_seqlens = torch.tensor([0, 41, 48, 50])
+
+    dense = ops.sparse_attention_reference(q, k, v, None, cu_seqlens, compress_ratio, indexer_budget=1 << 20)
+    sparse = ops.sparse_attention_reference(
+        q, k, v, _all_visible_blocks(lengths, compress_ratio), cu_seqlens, compress_ratio, indexer_budget=0
+    )
+    torch.testing.assert_close(sparse, dense, rtol=1e-4, atol=1e-5)
+
+
+def test_sparse_attention_reads_only_selected_blocks_and_the_open_block():
+    torch.manual_seed(0)
+    compress_ratio, n = 4, 22
+    q = torch.randn(n, 2, 8)
+    k = torch.randn(n, 2, 8, requires_grad=True)
+    v = torch.randn(n, 2, 8, requires_grad=True)
+    selected = torch.full((n, 2), -1, dtype=torch.int32)
+    selected[3:7, 0] = 0  # queries 3..6 can see block 0 only
+    selected[7:, 0] = 1  # block 1 = tokens 4..7
+    cu_seqlens = torch.tensor([0, n])
+
+    out = ops.sparse_attention_reference(q, k, v, selected, cu_seqlens, compress_ratio, indexer_budget=0)
+    # Query 18 (open block 16..19) reads tokens 4..7 and 16..18.
+    (grad,) = torch.autograd.grad(out[18].sum(), v)
+    read = grad.abs().sum(dim=(1, 2)).nonzero().flatten().tolist()
+    assert read == [4, 5, 6, 7, 16, 17, 18]
+
+
+def _layout_oracle(cu_seqlens, compress_ratio, page=16):
+    """Token-by-token construction of the paged layout."""
+    bounds = cu_seqlens.tolist()
+    total = bounds[-1]
+    out = {
+        k: torch.full((total,), -1, dtype=torch.int64)
+        for k in ("main_slot_mapping", "raw_slot_mapping", "comp_slot_mapping")
+    }
+    out.update(
+        {k: torch.zeros(total, dtype=torch.int32) for k in ("token_to_seq", "logical_positions", "visible_blocks")}
+    )
+    k_work, next_main, next_comp = [], 1, 1
+    for r, (s, e) in enumerate(zip(bounds[:-1], bounds[1:])):
+        n = e - s
+        for pos in range(n):
+            tok = s + pos
+            out["token_to_seq"][tok] = r
+            out["logical_positions"][tok] = pos
+            out["visible_blocks"][tok] = min((pos + 1) // compress_ratio, n // compress_ratio)
+            out["main_slot_mapping"][tok] = (next_main + pos // page) * page + pos % page
+            if tok + compress_ratio >= e:
+                out["raw_slot_mapping"][tok] = (r + 1) * compress_ratio + pos % compress_ratio
+            if (pos + 1) % compress_ratio == 0:
+                cpos = pos // compress_ratio
+                out["comp_slot_mapping"][tok] = (next_comp + cpos // page) * page + cpos % page
+        k_work += [(r, g) for g in range(n // compress_ratio)]
+        next_main += (n + page - 1) // page
+        next_comp += max((n // compress_ratio + page - 1) // page, 1)
+    out["k_work_metadata"] = torch.tensor(k_work, dtype=torch.int32).reshape(-1, 2)
+    out["num_main_blocks"], out["num_comp_blocks"] = next_main, next_comp
+    return out
+
+
+@pytest.mark.parametrize("lengths", [(1,), (3, 200, 16, 64, 65), (2, 1, 2)])
+def test_qsa_paged_layout_matches_the_token_by_token_construction(lengths):
+    cu_seqlens = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()])
+    layout = ops.qsa_paged_layout(cu_seqlens, 4, torch.device("cpu"))
+    oracle = _layout_oracle(cu_seqlens, 4)
+    for key, want in oracle.items():
+        got = layout[key]
+        assert torch.equal(got, want) if isinstance(want, torch.Tensor) else got == want, key
+    assert layout["main_block_table"][:, 0].tolist() == [
+        1 + sum((n + 15) // 16 for n in lengths[:i]) for i in range(len(lengths))
+    ]
+    assert layout["raw_block_table"].flatten().tolist() == list(range(1, len(lengths) + 1))
+
+
+def test_token_logprobs_reference_and_qsa_reference_gradients():
+    torch.manual_seed(0)
+    hidden = torch.randn(9, 16, requires_grad=True)
+    w = torch.randn(50, 16, requires_grad=True)
+    ids = torch.randint(0, 50, (9,))
+    lp = ops.token_logprobs_reference(hidden, w, ids, temperature=0.7)
+    torch.testing.assert_close(lp, torch.log_softmax(hidden @ w.T / 0.7, -1)[torch.arange(9), ids])
+
+    heads, kv_heads, d, c = 4, 2, 8, 32
+    x = torch.randn(30, c, requires_grad=True)
+    weights = [
+        torch.randn(*s, requires_grad=True) * 0.3
+        for s in ((heads * 2 * d, c), (kv_heads * d, c), (kv_heads * d, c), (d,), (d,), (c, heads * d))
+    ]
+    weights = [w.detach().requires_grad_() for w in weights]
+    freqs = torch.outer(torch.arange(64.0), 1.0 / (100.0 ** (torch.arange(2) / 2)))
+    cos_sin = torch.cat([freqs.cos(), freqs.sin()], dim=-1)  # rotates the first 4 of 8 dims
+    cu_seqlens = torch.tensor([0, 21, 30])
+    out = ops.qsa_reference(
+        x,
+        *weights,
+        torch.cat([torch.arange(21), torch.arange(9)]),
+        cu_seqlens,
+        cos_sin,
+        _all_visible_blocks([21, 9], 4),
+        num_heads=heads,
+        num_kv_heads=kv_heads,
+        head_dim=d,
+        compress_ratio=4,
+        indexer_budget=16,  # the 21-token sequence is sparse, the 9-token one dense
+        eps=1e-6,
+    )
+    assert out.shape == (30, c)
+    grads = torch.autograd.grad(out.sum(), [x, *weights])
+    assert all(g.isfinite().all() and g.abs().sum() > 0 for g in grads)

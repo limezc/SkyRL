@@ -158,3 +158,156 @@ def test_ple_sequences_do_not_depend_on_packing_and_match_the_reference():
     _assert_sequences_do_not_depend_on_packing(run, x, emb)
     ref = ops.ple_reference(x, emb, *weights, _cu(LENGTHS), hc_count=N, eps=EPS, dilation=DILATION)
     torch.testing.assert_close(run(x, emb, _cu(LENGTHS)).float(), ref.float(), rtol=0.05, atol=0.05)
+
+
+# Sparse attention, MoE and LM head at Qwen4-35B-A3B's shapes.
+HEADS, KV_HEADS, HEAD_DIM = 16, 2, 256
+INDEX_HEADS, INDEX_KV_HEADS, INDEX_DIM = 4, 1, 128
+COMPRESS, BUDGET, MROPE = 4, 2048, (11, 11, 10)
+EXPERTS, TOP_K, MOE_DIM, SHARED_DIM = 256, 8, 512, 512
+QSA_GEOMETRY = dict(
+    num_heads=HEADS,
+    num_kv_heads=KV_HEADS,
+    head_dim=HEAD_DIM,
+    index_heads=INDEX_HEADS,
+    index_kv_heads=INDEX_KV_HEADS,
+    index_head_dim=INDEX_DIM,
+    compress_ratio=COMPRESS,
+    indexer_budget=BUDGET,
+    mrope_section=MROPE,
+    eps=EPS,
+)
+
+
+def _qsa_weights():
+    return (
+        _randn(HEADS * 2 * HEAD_DIM, C, seed=30, scale=0.02),
+        _randn(KV_HEADS * HEAD_DIM, C, seed=31, scale=0.02),
+        _randn(KV_HEADS * HEAD_DIM, C, seed=32, scale=0.02),
+        _randn((INDEX_HEADS + INDEX_KV_HEADS) * INDEX_DIM, C, seed=33, scale=0.02),
+        _randn(HEAD_DIM, seed=34, scale=0.1),
+        _randn(HEAD_DIM, seed=35, scale=0.1),
+        _randn(INDEX_DIM, seed=36, scale=0.1),
+        _randn(INDEX_DIM, seed=37, scale=0.1),
+        _randn(C, HEADS * HEAD_DIM, seed=38, scale=0.02),
+    )
+
+
+def _positions(lengths):
+    return torch.cat([torch.arange(n, device="cuda") for n in lengths])
+
+
+@pytest.mark.parametrize("lengths", [LENGTHS, (2500, 300)], ids=["dense", "sparse"])
+def test_qsa_sequences_do_not_depend_on_packing_and_match_the_reference(lengths):
+    """Sequences of at most 2048 tokens attend densely; the 2500-token one reads the indexer's blocks."""
+    weights = _qsa_weights()
+    cos_sin = ops.rope_cos_sin_cache(65536, int(HEAD_DIM * 0.25), 1e7, torch.device("cuda"))
+    x = _randn(sum(lengths), C, seed=0)
+
+    def run(t, cu):
+        seq_lengths = (cu[1:] - cu[:-1]).tolist()
+        return ops.qsa_op(t, *weights, _positions(seq_lengths), cu, cos_sin, **QSA_GEOMETRY)
+
+    packed = run(x, _cu(lengths))
+    start = 0
+    for n in lengths:
+        assert torch.equal(run(x[start : start + n], _cu((n,))), packed[start : start + n]), n
+        start += n
+
+    if max(lengths) <= BUDGET:
+        ref = ops.qsa_reference(
+            x,
+            *weights[:3],
+            weights[4],
+            weights[5],
+            weights[8],
+            _positions(lengths),
+            _cu(lengths),
+            cos_sin,
+            None,
+            num_heads=HEADS,
+            num_kv_heads=KV_HEADS,
+            head_dim=HEAD_DIM,
+            compress_ratio=COMPRESS,
+            indexer_budget=BUDGET,
+            eps=EPS,
+        )
+        # The kernel reads NVFP4 keys and values; the reference reads them unquantized.
+        cosine = torch.nn.functional.cosine_similarity(packed.float().flatten(), ref.float().flatten(), dim=0)
+        assert cosine > 0.95, cosine
+
+
+def test_qsa_has_gradients_for_every_weight():
+    weights = [w.requires_grad_() for w in _qsa_weights()]
+    cos_sin = ops.rope_cos_sin_cache(65536, int(HEAD_DIM * 0.25), 1e7, torch.device("cuda"))
+    lengths = (2100, 40)
+    x = _randn(sum(lengths), C, seed=0).requires_grad_()
+    out = ops.qsa_op(x, *weights, _positions(lengths), _cu(lengths), cos_sin, **QSA_GEOMETRY)
+    grads = torch.autograd.grad(out.float().sum(), (x, *weights), allow_unused=True)
+    # The indexer weights (positions 4, 7, 8 of the inputs) only choose blocks: no gradient reaches them.
+    for i, g in enumerate(grads):
+        if i in (4, 7, 8):
+            assert g is None or not g.any(), i
+        else:
+            assert g is not None and g.isfinite().all() and g.abs().sum() > 0, i
+
+
+def _moe_weights():
+    return (
+        _randn(EXPERTS, C, seed=40, scale=0.05),
+        _randn(EXPERTS, 2 * MOE_DIM, C, seed=41, scale=0.02),
+        _randn(EXPERTS, C, MOE_DIM, seed=42, scale=0.02),
+        _randn(SHARED_DIM, C, seed=43, scale=0.02),
+        _randn(SHARED_DIM, C, seed=44, scale=0.02),
+        _randn(C, SHARED_DIM, seed=45, scale=0.02),
+        _randn(1, C, seed=46, scale=0.02),
+    )
+
+
+def test_moe_rows_do_not_depend_on_batch_and_match_the_reference():
+    weights = _moe_weights()
+    x = _randn(1100, C, seed=0)
+
+    def run(t):
+        return torch.cat(ops.moe_op(t, *weights, top_k=TOP_K), dim=-1)
+
+    full = run(x)
+    for m in (1, 2, 33, 512):
+        assert torch.equal(run(x[200 : 200 + m]), full[200 : 200 + m]), m
+
+    ref = torch.cat(ops.moe_reference(x, *weights, top_k=TOP_K), dim=-1)
+    torch.testing.assert_close(full.float(), ref.float(), rtol=0.05, atol=0.05)
+
+
+def test_moe_has_gradients_and_feeds_the_gated_residual():
+    weights = [w.requires_grad_() for w in _moe_weights()]
+    x = _randn(256, C, seed=0).requires_grad_()
+    triple = ops.moe_op(x, *weights, top_k=TOP_K)
+
+    residual = _randn(256, N * C, seed=1)
+    logits = _randn(256, N, seed=2)
+    new_res, mixed, _ = ops.hc_combine_and_mix_op(residual, triple, logits, *_hc_weights(), hc_count=N, eps=EPS)
+    merged = ops._moe_block_output_reference(triple)
+    torch.testing.assert_close(
+        new_res.float(), ops.hc_combine_reference(residual, merged, logits, N).float(), rtol=0.05, atol=0.05
+    )
+    assert torch.equal(ops.hc_combine_op(residual, triple, logits, hc_count=N), new_res)
+
+    grads = torch.autograd.grad(mixed.float().sum(), (x, *weights))
+    assert all(g.isfinite().all() and g.abs().sum() > 0 for g in grads)
+
+
+def test_token_logprobs_rows_do_not_depend_on_batch_or_chunking():
+    vocab = 248320
+    w = _randn(vocab, C, seed=50, scale=0.02).requires_grad_()
+    hidden = _randn(700, C, seed=0).requires_grad_()
+    ids = torch.randint(0, vocab, (700,), device="cuda", generator=torch.Generator(device="cuda").manual_seed(1))
+
+    full = ops.token_logprobs_op(hidden, w, ids)
+    assert full.dtype == torch.float32
+    assert torch.equal(ops.token_logprobs_op(hidden, w, ids, chunk_size=64), full)
+    assert torch.equal(ops.token_logprobs_op(hidden[300:301], w, ids[300:301]), full[300:301])
+    torch.testing.assert_close(full, ops.token_logprobs_reference(hidden, w, ids), rtol=0.02, atol=0.02)
+
+    grads = torch.autograd.grad(full.sum(), (hidden, w))
+    assert all(g.isfinite().all() and g.abs().sum() > 0 for g in grads)
