@@ -57,6 +57,9 @@ buffers alone need more than 180 GB.
 | merged (`merge_lora=true`, all-linear targets incl. routed experts) | 0 / 16,384, 0 / 16,370, 0 / 16,384, 0 / 16,130 |
 | per request (`merge_lora=false`, in-memory adapter sync) | 0 / 16,384, 0 / 16,384, 0 / 16,384, 0 / 16,124 |
 
+Full Qwen4-35B-A3B, per-request LoRA training (one B200 for the trainer, one for the engine, 3 GSM8K steps):
+0 / 8,481, 0 / 8,289 and 0 / 5,719. The trainer GPU peaks at 85 GB, and a step takes 25 to 35 s (sync 0.31 s).
+
 Per-request mode needs the engine's wrappers limited to the adapted modules
 (`engine_init_kwargs.lora_target_modules`: `q_proj k_proj v_proj o_proj in_proj_qkv in_proj_z in_proj_b in_proj_a
 out_proj gate_proj up_proj down_proj`) and no adapter on the routed experts (trainer targets: `linear_qkv linear_proj
