@@ -78,6 +78,13 @@ Megatron GPU tests need: `NVTE_FLASH_ATTN=0`
 Ops whose forward value comes from the rollout kernel (vLLM with `VLLM_BATCH_INVARIANT=1`) and whose gradient
 comes from a PyTorch reference of the same math. No model uses them yet.
 
+- Qwen4 end to end: `transformer_config_kwargs.qwen4_bit_exact=true` (`patches/megatron/qwen4_exp/bit_exact.py`)
+  with `fused_lm_head_logprob_backend=vllm_bit_exact`. `_validate_qwen4_bit_exact_cfg` (`skyrl/train/utils/utils.py`)
+  lists the required settings: NVFP4 KV cache, FP8 indexer cache, `min_tokens=0`, packed sequences,
+  `VLLM_BATCH_INVARIANT=1`. The count of mismatched tokens is `policy/rollout_train_logprobs_bit_mismatches`. Losses
+  that skip the old-logprob forward (for example `dppo`) do not emit it: check that
+  `minibatch_rollout_logprobs_abs_diff_max` is 0, or run with `policy_loss_type=regular`. GPU results are in
+  `patches/vllm/qwen4_bit_exact/README.md`.
 - `vjp.py`: `kernel_forward_reference_backward(kernel_op, reference_op, inputs)`, the autograd node. The
   reference runs in `backward` only, on the inputs that need a gradient.
 - `linear.py`: `bit_exact_linear` and `bit_exact_lora_linear`. The LoRA linear follows vLLM's order: base GEMM

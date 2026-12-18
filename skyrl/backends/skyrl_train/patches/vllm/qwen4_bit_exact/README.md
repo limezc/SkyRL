@@ -20,6 +20,19 @@ logprob differs in any bit.
 | NVFP4 + FP8 indexer | 0 / 65,008 | 0 / 65,008 |
 | BF16, patch applied, `VLLM_BATCH_INVARIANT=0` | 64,669 / 64,672 | 62,958 / 64,672 |
 
+Trainer against engine, same slice and date: SkyRL's Megatron trainer with `qwen4_bit_exact=true` (TP = EP = 1), one
+TP1 engine, NVFP4 KV cache, `min_tokens=0`, 32 sequences of 512 response tokens per step.
+
+| step | bit mismatches | note |
+|---|---|---|
+| 1 | 0 / 16,384 | weight sync before the first rollout |
+| 2 | 0 / 16,370 | the gradient was 0 (the slice earns no reward), so the weights did not change |
+
+With SkyRL's default `min_tokens=1` the first response token of each sequence differs by 1 to 2 ulp (28 / 16,381).
+
+Full Qwen4-35B-A3B, engine only (NVFP4 KV cache, prefix caching off): decode vs prefill 0 / 57,737, and prefill at
+concurrency 1 vs 32 0 / 57,737.
+
 ## Source
 
 - https://github.com/vllm-project/zero-mismatch-rl, branch `vllm/qwen4-35b-a3b`, commit `6ec3346961`
