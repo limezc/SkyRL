@@ -95,6 +95,28 @@ def _hf_rope(c, length):
     return rotary(x, torch.arange(length)[None])
 
 
+# transformers >= 5.18 feeds the QSA indexer cumulative valid-token counts (``create_compression_mask``)
+# instead of a 4D additive mask, and the indexer returns ``topk_indices`` instead of a mask.
+_HF_COUNTS_MASK = hasattr(hf, "prepare_compression_groups")
+
+
+def _hf_mask(length, dtype=torch.float32):
+    """The mask HF's QSA indexer / attention take for one unpadded sequence."""
+    if _HF_COUNTS_MASK:
+        return torch.arange(length + 1)[None]  # what create_compression_mask builds without cache or padding
+    return _hf_causal_mask(length, dtype)
+
+
+def _hf_selection(ref, x, rope, length, dtype=torch.float32):
+    """The HF indexer's per-query key visibility, as a bool [L, L]."""
+    out = ref(x, rope, _hf_mask(length, dtype), None)
+    if _HF_COUNTS_MASK:
+        from transformers.masking_utils import build_selection_mask
+
+        return build_selection_mask(out, length).reshape(length, length)
+    return out[0, 0] == 0
+
+
 def _hf_causal_mask(length, dtype=torch.float32):
     mask = torch.full((length, length), torch.finfo(dtype).min, dtype=dtype).triu(1)
     return mask[None, None]
@@ -133,7 +155,7 @@ def test_indexer_selection_matches_hf(length, chunks):
     torch.manual_seed(1)
     x = torch.randn(1, length, H)
     with torch.no_grad():
-        expected = ref(x, _hf_rope(c, length), _hf_causal_mask(length), None)[0, 0] == 0
+        expected = _hf_selection(ref, x, _hf_rope(c, length), length)
 
     packed, _ = _packed([length], pad_to=1)
     selection = ours.select(x.transpose(0, 1), _rope_table(c, length), packed)
@@ -168,8 +190,7 @@ def test_indexer_selection_matches_hf_bf16():
     x = torch.randn(1, length, H, dtype=torch.bfloat16)
     cos, sin = _hf_rope(c, length)
     with torch.no_grad():
-        mask = _hf_causal_mask(length, torch.bfloat16)
-        expected = ref(x, (cos.bfloat16(), sin.bfloat16()), mask, None)[0, 0] == 0
+        expected = _hf_selection(ref, x, (cos.bfloat16(), sin.bfloat16()), length, torch.bfloat16)
     packed, _ = _packed([length], pad_to=1)
     (seq,) = ours.select(x.transpose(0, 1), _rope_table(c, length), packed).sequences
     assert torch.equal(_qsa_token_mask(seq.block_mask, 0, length, RATIO, x.device), expected)
@@ -226,7 +247,7 @@ def test_sparse_attention_matches_hf_packed(chunks):
     expected, padding = [], torch.ones(total, dtype=torch.bool)
     for start, n in zip(cu_padded[:-1].tolist(), lengths):
         padding[start : start + n] = False
-        y, _ = ref(x[start : start + n][None], _hf_rope(c, n), _hf_causal_mask(n))
+        y, _ = ref(x[start : start + n][None], _hf_rope(c, n), _hf_mask(n))
         expected.append(y[0])
         torch.testing.assert_close(out[start : start + n], y[0], rtol=1e-5, atol=1e-5)
     assert torch.equal(core[padding], torch.zeros_like(core[padding]))

@@ -74,8 +74,7 @@ jobs:
         enable-cache: true
     - name: Run pytest
       run: |
-        uv run --extra tinker --extra jax --extra dev --with transformers==5.2.0 pytest --forked -s tests/tx/models/test_qwen3_5.py
-        uv run --extra tinker --extra jax --extra dev pytest --forked -s tests/tx tests/backends/test_jax_backend.py --ignore=tests/tx/gpu --ignore=tests/tx/models/test_qwen3_5.py
+        uv run --extra tinker --extra jax --extra dev pytest --forked -s tests/tx tests/backends/test_jax_backend.py --ignore=tests/tx/gpu
     - name: Run engine benchmarks
       # `--backend jax` is explicit: this step runs on a CPU runner, so it must
       # not inherit whatever EngineConfig happens to default to.
