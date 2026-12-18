@@ -307,13 +307,14 @@ def test_vllm_bit_exact_lm_head_backend_passes_temperature_and_the_unscaled_weig
     seen = {}
 
     def stand_in(hidden, weight, targets, *, temperature, chunk_size):
-        seen.update(weight=weight, temperature=temperature, chunk_size=chunk_size)
+        seen.update(weight=weight, temperature=temperature, chunk_size=chunk_size, hidden_dtype=hidden.dtype)
         return ops.token_logprobs_reference(hidden, weight, targets, temperature)
 
     monkeypatch.setattr(ops, "token_logprobs_op", stand_in)
     torch.manual_seed(0)
-    hidden = torch.randn(1, 10, 16, requires_grad=True)
-    weight = torch.randn(50, 16)
+    # Megatron hands over FP32 hidden states next to a BF16 weight; the kernel needs one dtype.
+    hidden = torch.randn(1, 10, 16).bfloat16().float().requires_grad_()
+    weight = torch.randn(50, 16).bfloat16()
     target = torch.randint(0, 50, (1, 10))
     cu = torch.tensor([0, 6, 10])
 
@@ -332,6 +333,7 @@ def test_vllm_bit_exact_lm_head_backend_passes_temperature_and_the_unscaled_weig
         return_entropy=True,
     )
     assert seen["weight"] is weight and seen["temperature"] == 0.7 and seen["chunk_size"] == 4
+    assert seen["hidden_dtype"] == torch.bfloat16
     assert logprobs.shape == entropy.shape == (2, 5)  # one logprob per predicted token
     assert entropy.isfinite().all() and not entropy.requires_grad
     logprobs.sum().backward()

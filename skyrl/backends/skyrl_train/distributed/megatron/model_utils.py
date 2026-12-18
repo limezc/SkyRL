@@ -535,7 +535,9 @@ def _vllm_bit_exact_logprobs(
     if vocab_start_index != 0 or vocab_end_index != weight.shape[0]:
         raise ValueError(f"Expected the whole vocabulary, got rows [{vocab_start_index}, {vocab_end_index})")
     batch, seq, hidden_size = hidden.shape
-    flat_hidden = hidden.reshape(-1, hidden_size)
+    # Megatron's Float16Module returns the last stage's output in FP32. The cast back to the weight dtype is
+    # exact for values that came from BF16, and gives the kernel the engine's bits.
+    flat_hidden = hidden.reshape(-1, hidden_size).to(weight.dtype)
     flat_target = target.reshape(-1).long()
     logprobs = token_logprobs_op(flat_hidden, weight, flat_target, temperature=temperature, chunk_size=chunk_size).view(
         batch, seq
