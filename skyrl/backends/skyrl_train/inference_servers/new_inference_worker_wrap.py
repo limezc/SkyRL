@@ -384,7 +384,9 @@ class NewInferenceWorkerWrap:
         overwrites every parameter on wake. ``offload_weights=True`` offloads them to
         CPU instead: a LoRA adapter sync does not send the base model again, so the
         wake must restore it. ``offload_kv`` controls whether the KV cache is
-        offloaded to CPU (preserved for frozen in-flight requests) or discarded. Model
+        offloaded to CPU (preserved for frozen in-flight requests) or discarded. vLLM
+        0.35's extensible KV cache lives outside the allocator pool: it is released
+        here when the KV is discarded, and stays on the GPU with ``offload_kv``. Model
         buffers live in the weights pool but are not sent by the broadcast (e.g.
         non-persistent rotary ``inv_freq``), so save them here and restore on
         wake -- as GPUWorker.sleep(level=2) does.
@@ -409,6 +411,14 @@ class NewInferenceWorkerWrap:
         if offload_weights:
             offload_tags += ("weights",)
         get_mem_allocator_instance().sleep(offload_tags=offload_tags)
+        # vLLM >= 0.35 keeps an extensible KV cache outside the allocator pool, which
+        # GPUWorker.sleep releases separately. Release it too when the KV is discarded.
+        # With offload_kv it has no CPU-offload path, so it stays resident (and intact)
+        # for the frozen in-flight requests.
+        extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
+        self._skyrl_released_extensible_kv = extensible_kv_cache is not None and not offload_kv
+        if self._skyrl_released_extensible_kv:
+            extensible_kv_cache.release_physical()
 
     def skyrl_wake_for_weight_sync(self, tags: list) -> None:
         """Wake the given allocator tags, restoring CPU-backed contents.
@@ -435,6 +445,11 @@ class NewInferenceWorkerWrap:
         # without fp8 KV cache or on a real-checkpoint boot). This path skips
         # Worker.wake_up, so the vllm_compat wake patch never sees it.
         if tags is None or "kv_cache" in tags:
+            # Map fresh zeroed pages for the extensible KV cache released in sleep, as
+            # GPUWorker.wake_up does.
+            if getattr(self, "_skyrl_released_extensible_kv", False):
+                self.model_runner.extensible_kv_cache.recommit()
+                self._skyrl_released_extensible_kv = False
             normalize_fp8_kv_scales_after_wake(self.model_runner)
 
     def _skyrl_draft_model(self):
