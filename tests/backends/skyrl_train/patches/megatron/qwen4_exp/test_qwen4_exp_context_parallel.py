@@ -408,7 +408,8 @@ def test_cp_qsa_attention_matches_cp1(cp, monkeypatch):
         torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5, msg=name)
 
 
-def test_cp_qsa_attention_cudnn_matches_cp1():
+@pytest.mark.parametrize("heads", [(24, 2), (16, 2), (8, 1)], ids=["qwen3.8_heads", "qwen4_heads", "qwen4_tp2_heads"])
+def test_cp_qsa_attention_cudnn_matches_cp1(heads):
     """``_CudnnQSAContextParallel`` with the real cuDNN kernels (Blackwell, bf16, Qwen3.8 heads) at
     CP=4: each of out / dq / dk / dv is as close to an fp32 reference as the CP=1 cuDNN path is."""
     if not torch.cuda.is_available():
@@ -421,7 +422,7 @@ def test_cp_qsa_attention_cudnn_matches_cp1():
         cudnn_qsa_metadata,
     )
 
-    cp, hq, hkv, d = 4, 24, 2, 256
+    (hq, hkv), cp, d = heads, 4, 256
     r, lengths, cu, masks = _cp_attention_case(cp, 4, "cuda")
     total = int(cu[-1])
     torch.manual_seed(2)
