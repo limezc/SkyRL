@@ -43,6 +43,10 @@ concurrency 1 vs 32 give the same count in every row.
 | MTP-3 (`index_share_for_mtp_iteration`) | 0 / 61,306 | 5,198 |
 | prefix caching off, `VLLM_BATCH_INVARIANT=0` | 56,564 / 57,967 | 5,158 |
 
+Full Qwen4-35B-A3B, trainer against engine, forward only (`trainer.policy.inference_only_init=true`, one B200 for
+the trainer and one for the engine, weight sync before the rollout): 0 / 8,430. Peak memory was 157 GB on the trainer
+GPU and 145 GB on the engine GPU.
+
 Full fine-tuning of the 40-layer model does not fit one B200 at TP = EP = 1: Megatron's parameter and gradient
 buffers alone need more than 180 GB.
 
