@@ -4,6 +4,7 @@ Two capturers stand in for two PP stages: stage 0 captures its layers and sends 
 installs it and captures the rest, and the last stage must then hold every layer.
 """
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -222,3 +223,25 @@ def test_general_plugin_installs_config_patch_in_a_fresh_vllm_process(relay, env
         env[relay.PP_RELAY_ENV] = env_value
     out = subprocess.run([sys.executable, "-c", _PLUGIN_PROBE], env=env, capture_output=True, text=True, timeout=300)
     assert expected in out.stdout, out.stdout + out.stderr
+
+
+@pytest.mark.parametrize(
+    "relay_env, transport, expected",
+    [
+        ("1", None, "nccl"),
+        ("1", "auto", "nccl"),
+        ("1", "copy_engine", "nccl"),
+        ("1", "nccl", "nccl"),
+        (None, None, None),
+        (None, "copy_engine", "copy_engine"),
+    ],
+)
+def test_active_relay_selects_the_nccl_pp_transport(relay, monkeypatch, relay_env, transport, expected):
+    """vLLM 0.35's copy-engine PP transport rejects the undeclared routed_experts tensor."""
+    for name, value in ((relay.PP_RELAY_ENV, relay_env), (relay.PP_TRANSPORT_ENV, transport)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    relay._use_nccl_pp_transport()
+    assert os.environ.get(relay.PP_TRANSPORT_ENV) == expected

@@ -629,9 +629,15 @@ def _masked_attention(q: Tensor, k: Tensor, v: Tensor, mask: Tensor, scale: floa
 
     The cuDNN SDPA backend is excluded: with torch 2.14.0 and cuDNN 9.24 on B200 it returns wrong
     values (up to inf / NaN, different on every run) for bf16 at head dim 256 with at most 16 heads,
-    256 or 512 queries and 4096 or more keys, with or without a mask. That covers a 512-query chunk
-    of a long sequence for Qwen4 (16 or 8 heads per rank) and for Qwen3.8 at TP=2 (12 heads). The
-    other backends are correct there, at 1.0-1.6x the time of this call.
+    256 or 512 queries and 4096 or more keys, with or without a mask and with or without grad. That
+    covers a 512-query chunk of a long sequence for Qwen4 (16 or 8 heads per rank) and for Qwen3.8
+    at TP=2 (12 heads). H100 is correct. The other backends are correct there, at 1.0-1.6x the time
+    of this call.
+
+    Trainer workers do not reach the bug today even without this: they import vLLM, and
+    ``vllm.platforms.cuda`` turns the cuDNN SDPA backend off for the whole process
+    (``torch.backends.cuda.enable_cudnn_sdp(False)``). The exclusion keeps the call correct in a
+    process that does not import vLLM (tests, standalone scripts) and if vLLM drops that line.
     """
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
