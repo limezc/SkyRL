@@ -43,6 +43,9 @@ tpu = [
 
 tinker = [
     "tinker>=0.25.0,<0.28.0",
+    # skyrl.tinker.extra imports aiohttp directly. It used to arrive through
+    # datasets -> fsspec[http], which datasets 5.2 (with huggingface-hub 2.x) no longer pulls.
+    "aiohttp",
     "fastapi[standard]",
     "sqlmodel",
     "sqlalchemy[asyncio]",
