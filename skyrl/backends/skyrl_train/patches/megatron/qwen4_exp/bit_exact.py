@@ -13,9 +13,13 @@ the ``[T, 1, C]`` embedding and the final mixer returns ``[T, 1, C]``.
 Supported: packed sequences, TP = CP = PP = EP = 1, no sequence parallelism, BF16 parameters. The MoE runs
 without Megatron's router, so there is no auxiliary load-balancing loss. The QSA indexer gets no gradient.
 
-LoRA: the layers run on merged weights. Each adapter is merged into its base weight with the arithmetic of
-megatron-bridge's weight export, so with ``merge_lora=true`` the engine receives the tensors the trainer ran.
-Adapter-only sync (``merge_lora=false``) is not bit-exact.
+LoRA has two modes, chosen by ``qwen4_bit_exact_merge_lora`` (copied from ``lora_config.merge_lora``):
+
+- merged: the layers run on merged weights. Each adapter is merged into its base weight with the arithmetic of
+  megatron-bridge's weight export, so the engine receives the tensors the trainer ran.
+- per request (adapter-only sync): the layers run the base GEMM and then vLLM's LoRA add, as an engine does for a
+  request that selects the adapter. Supported on the GDN and attention projections and on the shared expert.
+  vLLM has no LoRA path for the routed experts on the bit-exact MoE kernel.
 """
 
 from typing import Optional, Tuple
@@ -89,11 +93,11 @@ def merge_lora(base: Tensor, a: Tensor, b: Tensor, scale: float) -> Tensor:
     return (base.float() + scale * (b.float() @ a.float())).to(base.dtype)
 
 
-def _merged(module, split=None):
+def _merged(module, split=None, merge: bool = True):
     """The base weight of ``module``, split into HF tensors by ``split``, with its adapter merged into each."""
     base, adapter = _unwrap(module)
     parts = split(base.weight, None) if split is not None else (base.weight,)
-    if adapter is not None:
+    if adapter is not None and merge:
         a, b, scale = _lora_factors(adapter)
         b_parts = split(b, b.shape[-1]) if split is not None else (b,)
         parts = tuple(merge_lora(w, a, b_part, scale) for w, b_part in zip(parts, b_parts))
@@ -106,7 +110,21 @@ def hc_weights(hc) -> Tuple[Tensor, Tensor, Optional[Tensor], Tensor]:
     return hc.hc_norm.weight, hc.input_mix_weight_down.weight, inject, hc.input_mix_weight_up.weight
 
 
-def gdn_weights(gdn, config) -> Tuple[Tensor, ...]:
+def _factors(module, split=None) -> Optional[ops.LoRAFactors]:
+    """The adapter of ``module`` as per-request factors: ``B`` split into vLLM's output slices, ``A`` shared."""
+    _, adapter = _unwrap(module)
+    if adapter is None:
+        return None
+    a, b, scale = _lora_factors(adapter)
+    b_parts = tuple(split(b, b.shape[-1])) if split is not None else (b,)
+    return ops.LoRAFactors((a,) * len(b_parts), b_parts, scale)
+
+
+def _present(**factors) -> dict:
+    return {name: f for name, f in factors.items() if f is not None}
+
+
+def gdn_weights(gdn, config, merge: bool = True) -> Tuple[Tensor, ...]:
     """``(qkv, z, b, a, conv, A_log, dt_bias, norm, out)`` of a megatron-core GatedDeltaNet at TP = 1.
 
     ``in_proj`` groups its rows by key head (``split_gdn_linear_weights``); the output norm is zero-centered,
@@ -124,7 +142,7 @@ def gdn_weights(gdn, config) -> Tuple[Tensor, ...]:
 
     in_proj, adapter = _unwrap(gdn.in_proj)
     projections = split(in_proj.weight)
-    if adapter is not None:
+    if adapter is not None and merge:
         a, b, scale = _lora_factors(adapter)
         delta = torch.zeros_like(in_proj.weight) + scale * (b @ a)
         projections = tuple((w + d).to(w.dtype) for w, d in zip(projections, split(delta)))
@@ -134,11 +152,30 @@ def gdn_weights(gdn, config) -> Tuple[Tensor, ...]:
         gdn.A_log,
         gdn.dt_bias,
         gdn.out_norm.weight + 1,
-        _merged(gdn.out_proj),
+        _merged(gdn.out_proj, merge=merge),
     )
 
 
-def attention_weights(attention, config) -> Tuple[Tensor, ...]:
+def gdn_lora(gdn, config) -> dict:
+    """Per-request adapters of a GatedDeltaNet on vLLM's packed projections ``[qkv; z]`` and ``[b; a]``."""
+    from megatron.bridge.models.conversion.param_mapping import (
+        _split_gdn_grouped_to_separate,
+        split_gdn_linear_weights,
+    )
+
+    def split(weight, feature_dim):
+        qkvz, ba = split_gdn_linear_weights(config, weight, tp_size=1, feature_dim=feature_dim)
+        return _split_gdn_grouped_to_separate(config, qkvz, ba, feature_dim=feature_dim)
+
+    in_proj = _factors(gdn.in_proj, split)
+    qkvz = ba = None
+    if in_proj is not None:
+        qkvz = ops.LoRAFactors(in_proj.a[:2], in_proj.b[:2], in_proj.scaling)
+        ba = ops.LoRAFactors(in_proj.a[2:], in_proj.b[2:], in_proj.scaling)
+    return _present(qkvz=qkvz, ba=ba, out=_factors(gdn.out_proj))
+
+
+def attention_weights(attention, config, merge: bool = True) -> Tuple[Tensor, ...]:
     """``(q_and_gate, k, v, index_qk, q_norm, k_norm, index_q_norm, index_k_norm, o)`` of the gated attention.
 
     ``linear_qkv`` interleaves ``[q, gate, k, v]`` per query group (``split_qkv_weights``); the HF ``q_proj``
@@ -146,7 +183,7 @@ def attention_weights(attention, config) -> Tuple[Tensor, ...]:
     """
     from megatron.bridge.models.conversion.param_mapping import split_qkv_weights
 
-    q, k, v = _merged(attention.linear_qkv, lambda w, dim: split_qkv_weights(config, w, feature_dim=dim))
+    q, k, v = _merged(attention.linear_qkv, lambda w, dim: split_qkv_weights(config, w, feature_dim=dim), merge)
     indexer = attention.indexer
     return (
         q,
@@ -157,8 +194,16 @@ def attention_weights(attention, config) -> Tuple[Tensor, ...]:
         attention.k_layernorm.weight,
         indexer.q_layernorm.weight,
         indexer.k_layernorm.weight,
-        _merged(attention.linear_proj),
+        _merged(attention.linear_proj, merge=merge),
     )
+
+
+def attention_lora(attention, config) -> dict:
+    """Per-request adapters of the gated attention on vLLM's packed ``[q; k; v]`` projection and on ``o``."""
+    from megatron.bridge.models.conversion.param_mapping import split_qkv_weights
+
+    qkv = _factors(attention.linear_qkv, lambda w, dim: split_qkv_weights(config, w, feature_dim=dim))
+    return _present(qkv=qkv, o=_factors(attention.linear_proj))
 
 
 def _expert_weights(linear, num_experts: int) -> Tensor:
@@ -178,7 +223,7 @@ def _expert_weights(linear, num_experts: int) -> Tensor:
     return torch.stack([merge_lora(w, *_lora_factors(adapter, i)) for i, w in enumerate(weights)])
 
 
-def moe_weights(mlp, config) -> Tuple[Tensor, ...]:
+def moe_weights(mlp, config, merge: bool = True) -> Tuple[Tensor, ...]:
     """``(router, gate_up [E, 2I, C], down [E, C, I], shared_gate, shared_up, shared_down, shared_expert_gate)``.
 
     Megatron's ``linear_fc1`` holds ``[gate; up]`` at TP = 1, as the HF ``gate_up_proj`` does. The shared
@@ -188,14 +233,55 @@ def moe_weights(mlp, config) -> Tuple[Tensor, ...]:
     router, router_adapter = _unwrap(mlp.router)
     if router_adapter is not None:
         raise NotImplementedError("qwen4_bit_exact does not support LoRA on the MoE router")
+    expert_linears = (
+        [m for e in experts.local_experts for m in (e.linear_fc1, e.linear_fc2)]
+        if hasattr(experts, "local_experts")
+        else [experts.linear_fc1, experts.linear_fc2]
+    )
+    if not merge and any(_unwrap(m)[1] is not None for m in expert_linears):
+        raise NotImplementedError(
+            "qwen4_bit_exact with per-request LoRA does not support adapters on the routed experts: vLLM has no "
+            "LoRA path for them on the bit-exact MoE kernel. Exclude them from the LoRA targets, or use "
+            "lora_config.merge_lora=true."
+        )
     if hasattr(experts, "local_experts"):
         gate_up = torch.stack([_merged(e.linear_fc1) for e in experts.local_experts])
         down = torch.stack([_merged(e.linear_fc2) for e in experts.local_experts])
     else:
         gate_up = _expert_weights(experts.linear_fc1, config.num_moe_experts)
         down = _expert_weights(experts.linear_fc2, config.num_moe_experts)
-    shared_gate, shared_up = _merged(shared.linear_fc1, lambda w, dim: w.chunk(2, dim=0))
-    return (router.weight, gate_up, down, shared_gate, shared_up, _merged(shared.linear_fc2), shared.gate_weight)
+    shared_gate, shared_up = _merged(shared.linear_fc1, lambda w, dim: w.chunk(2, dim=0), merge)
+    shared_down = _merged(shared.linear_fc2, merge=merge)
+    return (router.weight, gate_up, down, shared_gate, shared_up, shared_down, shared.gate_weight)
+
+
+def moe_lora(mlp) -> dict:
+    """Per-request adapters of the shared expert on vLLM's packed ``[gate; up]`` projection and on ``down``."""
+    shared = mlp.shared_experts
+    return _present(
+        shared_gate_up=_factors(shared.linear_fc1, lambda w, dim: w.chunk(2, dim=0)),
+        shared_down=_factors(shared.linear_fc2),
+    )
+
+
+_LORA_KERNELS: dict = {}
+
+
+def per_request_lora(config, device) -> Optional[dict]:
+    """Keyword arguments that put an op in per-request LoRA mode, or None in merged mode or without LoRA."""
+    if getattr(config, "qwen4_bit_exact_merge_lora", True):
+        return None
+    max_rank = int(getattr(config, "qwen4_bit_exact_max_lora_rank", 0))
+    if max_rank <= 0:
+        raise ValueError("Per-request LoRA needs qwen4_bit_exact_max_lora_rank (the engines' max_lora_rank)")
+    kernel = _LORA_KERNELS.get((device, max_rank))
+    if kernel is None:
+        from skyrl.backends.skyrl_train.kernels.bit_exact.vllm_kernels import (
+            VLLMLoRAKernel,
+        )
+
+        kernel = _LORA_KERNELS[(device, max_rank)] = VLLMLoRAKernel(device, max_lora_rank=max_rank)
+    return dict(lora_kernel=kernel, max_lora_rank=max_rank)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -278,21 +364,28 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
             residual, pending, injection, *attn_hc, hc_count=n, eps=eps
         )
 
+    per_request = per_request_lora(config, mixed.device)
+    merge = per_request is None
+
+    def adapters(factors):
+        return {} if merge else dict(lora=factors(), **per_request)
+
     if layer._qwen4_is_gdn:
         attn_out = ops.gdn_op(
             mixed,
-            *gdn_weights(layer.self_attention, config),
+            *gdn_weights(layer.self_attention, config, merge),
             cu,
             num_k_heads=config.linear_num_key_heads,
             head_k_dim=config.linear_key_head_dim,
             num_v_heads=config.linear_num_value_heads,
             head_v_dim=config.linear_value_head_dim,
             eps=eps,
+            **adapters(lambda: gdn_lora(layer.self_attention, config)),
         )
     else:
         attn_out = ops.qsa_op(
             mixed,
-            *attention_weights(layer.self_attention, config),
+            *attention_weights(layer.self_attention, config, merge),
             positions,
             cu,
             rope_table(config, mixed.device),
@@ -306,12 +399,18 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
             indexer_budget=config.qwen4_indexer_budget,
             mrope_section=tuple(config.qwen4_mrope_section),
             eps=eps,
+            **adapters(lambda: attention_lora(layer.self_attention, config)),
         )
 
     residual, mlp_in, injection = ops.hc_combine_and_mix_op(
         residual, attn_out, injection, *hc_weights(layer.mlp_hyper_connection), hc_count=n, eps=eps
     )
-    routed, shared, shared_gate = ops.moe_op(mlp_in, *moe_weights(layer.mlp, config), top_k=config.moe_router_topk)
+    routed, shared, shared_gate = ops.moe_op(
+        mlp_in,
+        *moe_weights(layer.mlp, config, merge),
+        top_k=config.moe_router_topk,
+        **adapters(lambda: moe_lora(layer.mlp)),
+    )
     return pack_carry(residual, routed, shared, shared_gate, injection)
 
 

@@ -616,9 +616,12 @@ def _validate_qwen4_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:
             f"{name} needs generator.inference_engine.engine_init_kwargs.kv_cache_dtype=nvfp4 and "
             f"engine_init_kwargs.attention_config.indexer_kv_dtype=fp8, got {kv_dtype!r} and {indexer_dtype!r}"
         )
-    # With LoRA the trainer runs on merged weights, and only a merged sync gives the engines the same tensors.
-    if cfg.trainer.policy.model.lora.rank > 0 and not mc.lora_config.merge_lora:
-        raise ValueError(f"{name} with LoRA needs trainer.policy.megatron_config.lora_config.merge_lora=true")
+    # The bit-exact layers follow the sync mode: merged weights for a merged sync, vLLM's per-request LoRA path
+    # (with the engines' max_lora_rank) for an adapter-only sync.
+    lora_cfg = cfg.trainer.policy.model.lora
+    if lora_cfg.rank > 0:
+        mc.transformer_config_kwargs["qwen4_bit_exact_merge_lora"] = bool(mc.lora_config.merge_lora)
+        mc.transformer_config_kwargs["qwen4_bit_exact_max_lora_rank"] = int(lora_cfg.max_lora_rank or lora_cfg.rank)
     # SkyRL sends min_tokens=1 by default. vLLM then masks the stop tokens for the first generated token, and the
     # logprob it reports for that token is over the masked distribution, which the trainer does not reproduce.
     min_tokens = (cfg.generator.sampling_params.additional_kwargs or {}).get("min_tokens")

@@ -56,6 +56,11 @@ class Qwen4ExpModelProvider(GPTModelProvider):
     # for bit. Needs VLLM_BATCH_INVARIANT=1, the patched vLLM of ``patches/vllm/qwen4_bit_exact/`` and an
     # SM100 GPU, at TP = CP = PP = EP = 1.
     qwen4_bit_exact: bool = False
+    # LoRA in the bit-exact forward: True runs merged weights (merged weight sync), False runs vLLM's per-request
+    # LoRA path (adapter-only sync). The config check copies ``lora_config.merge_lora`` and the engines'
+    # ``max_lora_rank`` here.
+    qwen4_bit_exact_merge_lora: bool = True
+    qwen4_bit_exact_max_lora_rank: int = 0
     # Rows of the RoPE table of the bit-exact forward: the longest sequence it can run.
     qwen4_bit_exact_max_positions: int = 262144
 

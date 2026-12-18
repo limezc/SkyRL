@@ -126,12 +126,14 @@ class _ReferenceOps:
         return ops.ple_reference(residual, embedding, *weights_and_cu, hc_count=hc_count, eps=eps, dilation=dilation)
 
     @staticmethod
-    def gdn_op(x, *weights_and_cu, **geometry):
-        return ops.gdn_reference(x, *weights_and_cu, **geometry)
+    def gdn_op(x, *weights_and_cu, lora=None, lora_kernel=None, max_lora_rank=0, **geometry):
+        return ops.gdn_reference(x, *weights_and_cu, lora=lora, **geometry)
 
     @staticmethod
-    def moe_op(x, *weights, top_k):
-        return ops.moe_reference(x, *weights, top_k=top_k)
+    def moe_op(x, *weights, top_k, lora=None, lora_kernel=None, max_lora_rank=0):
+        return ops.moe_reference(x, *weights, top_k=top_k, lora=lora)
+
+    LoRAFactors = ops.LoRAFactors
 
 
 def _randomize(module):
@@ -381,10 +383,9 @@ def test_config_check_requires_the_nvfp4_kv_cache_and_the_bit_exact_lm_head(monk
     cfg = _bit_exact_cfg()
     cfg.trainer.policy.model.lora.rank = 16
     cfg.trainer.policy.megatron_config.lora_config.merge_lora = False
-    with pytest.raises(ValueError, match="merge_lora=true"):
-        _validate_qwen4_bit_exact_cfg(cfg)
-    cfg.trainer.policy.megatron_config.lora_config.merge_lora = True
     _validate_qwen4_bit_exact_cfg(cfg)
+    kwargs = cfg.trainer.policy.megatron_config.transformer_config_kwargs
+    assert kwargs["qwen4_bit_exact_merge_lora"] is False and kwargs["qwen4_bit_exact_max_lora_rank"] == 16
 
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT=1"):
@@ -577,3 +578,87 @@ def test_disabled_adapter_and_router_adapter():
     mlp.router = _wrap(mlp.router.weight, seed=1)
     with pytest.raises(NotImplementedError, match="router"):
         bit_exact.moe_weights(mlp, cfg)
+
+
+def _float_adapters(wrapper):
+    for linear in (wrapper.adapter.linear_in, wrapper.adapter.linear_out):
+        linear.weight.data = linear.weight.data.float()
+    return wrapper
+
+
+def test_per_request_lora_computes_the_same_function_as_merged_lora(monkeypatch):
+    """Two wired layers with adapters on the GDN projections and the shared expert, references for the kernels."""
+    monkeypatch.setattr(bit_exact, "ops", _ReferenceOps)
+    monkeypatch.setattr(
+        bit_exact,
+        "per_request_lora",
+        lambda config, device: (
+            None if config.qwen4_bit_exact_merge_lora else dict(lora_kernel=None, max_lora_rank=RANK)
+        ),
+    )
+    c = _hf_config()
+    ref = hf.Qwen4ExpTextModel(c)
+    _randomize(ref)
+    cfg = _megatron_config(c)
+    torch.manual_seed(1)
+    tokens = torch.randint(10, c.vocab_size, (29,))
+    cu = torch.tensor([0, 17, 29])
+    packed = types.SimpleNamespace(cu_seqlens_q=cu, cu_seqlens_q_padded=None)
+    layers = [_megatron_layer(layer, cfg, i, tokens, cu) for i, layer in enumerate(ref.layers)]
+    for i, layer in enumerate(layers):
+        gdn, shared = layer.self_attention, layer.mlp.shared_experts
+        gdn.in_proj = _float_adapters(_wrap(gdn.in_proj.weight, seed=10 * i + 1))
+        gdn.out_proj = _float_adapters(_wrap(gdn.out_proj.weight, seed=10 * i + 2))
+        shared.linear_fc1 = _float_adapters(_wrap(shared.linear_fc1.weight, seed=10 * i + 3))
+        shared.linear_fc2 = _float_adapters(_wrap(shared.linear_fc2.weight, seed=10 * i + 4))
+
+    def run(merge):
+        cfg.qwen4_bit_exact_merge_lora = merge
+        hidden = ref.embed_tokens(tokens)[:, None]
+        for layer in layers:
+            hidden = bit_exact.layer_forward(layer, hidden, packed)
+        return hidden
+
+    with torch.no_grad():
+        base = run(True)
+        merged, per_request = run(True), run(False)
+        for layer in layers:
+            layer.self_attention.in_proj._adapter_enabled = False
+        without_one_adapter = run(False)
+    assert torch.equal(base, merged)
+    torch.testing.assert_close(per_request, merged, rtol=2e-3, atol=2e-4)
+    assert (without_one_adapter - per_request).abs().max() > 1e-2
+
+    # Gradients reach the adapter factors through the per-request path.
+    for layer in layers:
+        layer.self_attention.in_proj._adapter_enabled = True
+    run(False).sum().backward()
+    adapter = layers[0].self_attention.in_proj.adapter
+    assert adapter.linear_in.weight.grad.abs().sum() > 0 and adapter.linear_out.weight.grad.abs().sum() > 0
+
+
+def test_per_request_lora_factors_follow_vllm_slices_and_reject_routed_experts():
+    c = _hf_config()
+    cfg = _megatron_config(c)
+    ref = hf.Qwen4ExpTextGatedDeltaNet(c, layer_idx=0)
+    _randomize(ref)
+    gdn = _megatron_gdn(ref, cfg)
+    gdn.in_proj = _wrap(gdn.in_proj.weight, seed=1)
+    factors = bit_exact.gdn_lora(gdn, cfg)
+    key_dim = c.linear_num_key_heads * c.linear_key_head_dim
+    val_dim = c.linear_num_value_heads * c.linear_value_head_dim
+    assert set(factors) == {"qkvz", "ba"}
+    assert [b.shape[0] for b in factors["qkvz"].b] == [2 * key_dim + val_dim, val_dim]
+    assert [b.shape[0] for b in factors["ba"].b] == [c.linear_num_value_heads] * 2
+    assert all(a is gdn.in_proj.adapter.linear_in.weight for a in (*factors["qkvz"].a, *factors["ba"].a))
+    assert factors["qkvz"].scaling == ALPHA / RANK
+    # The base weight views are unmerged in this mode.
+    qkv, *_ = bit_exact.gdn_weights(gdn, cfg, merge=False)
+    assert torch.equal(qkv, ref.in_proj_qkv.weight)
+
+    moe = hf.Qwen4ExpTextSparseMoeBlock(c)
+    mlp = _megatron_moe(moe)
+    mlp.experts.linear_fc1 = _wrap(mlp.experts.linear_fc1, seed=2)
+    bit_exact.moe_weights(mlp, cfg, merge=True)
+    with pytest.raises(NotImplementedError, match="routed experts"):
+        bit_exact.moe_weights(mlp, cfg, merge=False)

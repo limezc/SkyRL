@@ -319,3 +319,25 @@ def test_token_logprobs_reference_and_qsa_reference_gradients():
     assert out.shape == (30, c)
     grads = torch.autograd.grad(out.sum(), [x, *weights])
     assert all(g.isfinite().all() and g.abs().sum() > 0 for g in grads)
+
+
+def test_lora_linear_reference_equals_the_merged_linear():
+    torch.manual_seed(0)
+    x, w = torch.randn(7, 12), torch.randn(9, 12)
+    a = (torch.randn(3, 12), torch.randn(3, 12))
+    b = (torch.randn(4, 3), torch.randn(5, 3))
+    factors = ops.LoRAFactors(a, b, 0.5)
+    merged = w + 0.5 * torch.cat([b[0] @ a[0], b[1] @ a[1]])
+    torch.testing.assert_close(ops.lora_linear_reference(x, w, factors), x @ merged.T, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(
+        ops.lora_linear_reference(x, w[4:], factors, part=1), x @ merged[4:].T, rtol=1e-4, atol=1e-5
+    )
+    assert torch.equal(ops.lora_linear_reference(x, w, None), x @ w.T)
+
+    plan = ops._LoRAPlan({"qkv": factors}, kernel=lambda *args: None, max_rank=4)
+    assert plan.enabled and len(plan.tensors) == 4
+    rebuilt = plan.unpack(plan.tensors)["qkv"]
+    assert rebuilt.scaling == 0.5 and all(x is y for x, y in zip(rebuilt.a + rebuilt.b, a + b))
+    assert not ops._LoRAPlan(None, None, 0).enabled and ops._LoRAPlan({}, None, 0).enabled
+    with pytest.raises(ValueError, match="lora_kernel"):
+        ops._LoRAPlan({"qkv": factors}, None, 0)

@@ -12,16 +12,73 @@ Adapted from the ``megatron/qwen4-35b-a3b`` branch of https://github.com/vllm-pr
 """
 
 import math
-from typing import Callable, Optional, Tuple
+from typing import Callable, Mapping, NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from skyrl.backends.skyrl_train.kernels.bit_exact.linear import (
+    LoRAKernel,
+    stack_lora_factors,
+)
 from skyrl.backends.skyrl_train.kernels.bit_exact.vjp import (
     kernel_forward_reference_backward,
 )
+
+
+class LoRAFactors(NamedTuple):
+    """One adapter on a (possibly packed) vLLM linear: a factor pair per output slice, in vLLM's slice order."""
+
+    a: Tuple[Tensor, ...]  # [rank, in] each
+    b: Tuple[Tensor, ...]  # [out_slice, rank] each, unscaled
+    scaling: float  # alpha / rank
+
+
+class _LoRAPlan:
+    """The adapters of one op, flattened to autograd inputs and rebuilt inside the kernel and the reference.
+
+    ``lora=None`` is an engine without LoRA. A mapping, even an empty one, is an engine started with LoRA, which
+    changes some base paths (see ``qsa_op``).
+    """
+
+    def __init__(self, lora: Optional[Mapping[str, LoRAFactors]], kernel: Optional[LoRAKernel], max_rank: int):
+        self.enabled = lora is not None
+        self.names = sorted(lora) if lora else []
+        self.meta = {n: (len(lora[n].a), lora[n].scaling) for n in self.names}
+        self.tensors = tuple(t for n in self.names for t in (*lora[n].a, *lora[n].b))
+        self.kernel, self.max_rank = kernel, max_rank
+        if self.names and kernel is None:
+            raise ValueError("LoRA factors need a lora_kernel (VLLMLoRAKernel on a GPU)")
+
+    def unpack(self, tensors) -> dict:
+        out, i = {}, 0
+        for n in self.names:
+            slices, scaling = self.meta[n]
+            out[n] = LoRAFactors(tuple(tensors[i : i + slices]), tuple(tensors[i + slices : i + 2 * slices]), scaling)
+            i += 2 * slices
+        return out
+
+    def linear(self, x: Tensor, weight: Tensor, factors: Optional[LoRAFactors]) -> Tensor:
+        """vLLM's LoRA linear: the base GEMM rounded to the model dtype, then the in-place adapter add."""
+        y = _vllm_linear(x, weight)
+        if factors is not None:
+            max_rank = self.max_rank or max(a.shape[0] for a in factors.a)
+            a_stacked, b_stacked = stack_lora_factors(factors.a, factors.b, factors.scaling, max_rank, weight.dtype)
+            self.kernel(y, x.contiguous(), a_stacked, b_stacked, tuple(b.shape[0] for b in factors.b))
+        return y
+
+
+def lora_linear_reference(x: Tensor, weight: Tensor, factors: Optional[LoRAFactors], part: Optional[int] = None):
+    """``x W^T`` plus the adapter delta of output slice ``part`` (all slices, concatenated, when None)."""
+    out = F.linear(x, weight)
+    if factors is None:
+        return out
+    parts = range(len(factors.a)) if part is None else (part,)
+    delta = [factors.scaling * F.linear(F.linear(x.float(), factors.a[i].float()), factors.b[i].float()) for i in parts]
+    return (out.float() + torch.cat(delta, dim=-1)).to(out.dtype)
+
 
 # ------------------------------------------------------------------------------------------------
 # References (differentiable; FP32 math, rounded to the input dtype where the kernels round)
@@ -131,26 +188,32 @@ def gdn_reference(
     head_v_dim: int,
     eps: float,
     delta_rule: Callable[[Tensor, Tensor, Tensor, Tensor, Tensor], Tensor] = gated_delta_rule_reference,
+    lora: Optional[Mapping[str, LoRAFactors]] = None,
 ) -> Tensor:
-    """HF ``Qwen4ExpTextGatedDeltaNet`` on packed tokens: projections, short conv, delta rule, gated norm."""
+    """HF ``Qwen4ExpTextGatedDeltaNet`` on packed tokens: projections, short conv, delta rule, gated norm.
+
+    ``lora`` keys: ``qkvz`` (slices qkv, z), ``ba`` (slices b, a), ``out``.
+    """
+    lora = lora or {}
     t = x.shape[0]
     key_dim, val_dim = num_k_heads * head_k_dim, num_v_heads * head_v_dim
-    conv = _causal_depthwise_conv(F.linear(x, w_qkv), w_conv, cu_seqlens)
+    conv = _causal_depthwise_conv(lora_linear_reference(x, w_qkv, lora.get("qkvz"), 0), w_conv, cu_seqlens)
     q, k, v = conv.split([key_dim, key_dim, val_dim], dim=-1)
     repeat = num_v_heads // num_k_heads
     q = _l2norm(q.view(t, num_k_heads, head_k_dim)).repeat_interleave(repeat, dim=1)
     k = _l2norm(k.view(t, num_k_heads, head_k_dim)).repeat_interleave(repeat, dim=1)
     v = v.view(t, num_v_heads, head_v_dim)
-    g = -a_log.float().exp() * F.softplus(F.linear(x, w_a).float() + dt_bias.float())
-    beta = torch.sigmoid(F.linear(x, w_b).float())
+    g = -a_log.float().exp() * F.softplus(lora_linear_reference(x, w_a, lora.get("ba"), 1).float() + dt_bias.float())
+    beta = torch.sigmoid(lora_linear_reference(x, w_b, lora.get("ba"), 0).float())
 
     bounds = cu_seqlens.tolist()
     core = torch.cat(
         [delta_rule(q[s:e], k[s:e], v[s:e], g[s:e], beta[s:e]) for s, e in zip(bounds[:-1], bounds[1:])], dim=0
     ).float()
     normed = core * torch.rsqrt(core.square().mean(dim=-1, keepdim=True) + eps) * w_norm.float()
-    gated = normed * torch.sigmoid(F.linear(x, w_z).float().view(t, num_v_heads, head_v_dim))
-    return F.linear(gated.reshape(t, val_dim).to(w_out.dtype), w_out)
+    z = lora_linear_reference(x, w_z, lora.get("qkvz"), 1)
+    gated = normed * torch.sigmoid(z.float().view(t, num_v_heads, head_v_dim))
+    return lora_linear_reference(gated.reshape(t, val_dim).to(w_out.dtype), w_out, lora.get("out"))
 
 
 def ple_reference(
@@ -409,8 +472,14 @@ def gdn_op(
     head_v_dim: int,
     eps: float,
     delta_rule_reference: Optional[Callable[[Tensor, Tensor, Tensor, Tensor, Tensor], Tensor]] = None,
+    lora: Optional[Mapping[str, LoRAFactors]] = None,
+    lora_kernel: Optional[LoRAKernel] = None,
+    max_lora_rank: int = 0,
 ) -> Tensor:
     """GDN linear attention (HF ``Qwen4ExpTextGatedDeltaNet``) on vLLM's SM100 chunk-form prefill kernels.
+
+    ``lora`` holds per-request adapters on vLLM's packed projections: ``qkvz`` (slices qkv, z), ``ba`` (slices
+    b, a) and ``out``. ``max_lora_rank`` is the engine's.
 
     Args:
         x: ``[T, C]`` sub-layer input.
@@ -435,11 +504,15 @@ def gdn_op(
     geometry = dict(
         num_k_heads=num_k_heads, head_k_dim=head_k_dim, num_v_heads=num_v_heads, head_v_dim=head_v_dim, eps=eps
     )
+    plan = _LoRAPlan(lora, lora_kernel, max_lora_rank)
 
-    def kernel(inp, wqkv, wz, wb, wa, wconv, alog, dtb, wnorm, wout):
+    def kernel(inp, wqkv, wz, wb, wa, wconv, alog, dtb, wnorm, wout, *factors):
+        adapters = plan.unpack(factors)
         t = inp.shape[0]
-        mixed_qkv, z = _vllm_linear(inp, torch.cat([wqkv, wz], dim=0)).split([qkv_dim, val_dim], dim=-1)
-        b_proj, a_proj = _vllm_linear(inp, torch.cat([wb, wa], dim=0)).split([num_v_heads, num_v_heads], dim=-1)
+        qkvz = plan.linear(inp, torch.cat([wqkv, wz], dim=0), adapters.get("qkvz"))
+        mixed_qkv, z = qkvz.split([qkv_dim, val_dim], dim=-1)
+        ba = plan.linear(inp, torch.cat([wb, wa], dim=0), adapters.get("ba"))
+        b_proj, a_proj = ba.split([num_v_heads, num_v_heads], dim=-1)
         # Slot 0 is vLLM's null block; every sequence starts from an empty conv state.
         conv = causal_conv1d_fn(
             mixed_qkv.transpose(0, 1),
@@ -489,9 +562,9 @@ def gdn_op(
             is_rms_norm=True,
             activation="sigmoid",
         )
-        return _vllm_linear(normed.reshape(t, val_dim), wout)
+        return plan.linear(normed.reshape(t, val_dim), wout, adapters.get("out"))
 
-    def reference(inp, wqkv, wz, wb, wa, wconv, alog, dtb, wnorm, wout):
+    def reference(inp, wqkv, wz, wb, wa, wconv, alog, dtb, wnorm, wout, *factors):
         return gdn_reference(
             inp,
             wqkv,
@@ -505,11 +578,12 @@ def gdn_op(
             wout,
             cu_seqlens,
             delta_rule=delta_rule_reference or _fla_gated_delta_rule,
+            lora=plan.unpack(factors),
             **geometry,
         )
 
     return kernel_forward_reference_backward(
-        kernel, reference, (x, w_qkv, w_z, w_b, w_a, w_conv, a_log, dt_bias, w_norm, w_out)
+        kernel, reference, (x, w_qkv, w_z, w_b, w_a, w_conv, a_log, dt_bias, w_norm, w_out, *plan.tensors)
     )
 
 
@@ -640,17 +714,22 @@ def qsa_reference(
     compress_ratio: int,
     indexer_budget: int,
     eps: float,
+    lora: Optional[Mapping[str, LoRAFactors]] = None,
 ) -> Tensor:
-    """HF ``Qwen4ExpTextAttention`` given the indexer's block selection. ``w_q`` holds ``[query; gate]`` per head."""
+    """HF ``Qwen4ExpTextAttention`` given the indexer's block selection. ``w_q`` holds ``[query; gate]`` per head.
+
+    ``lora`` keys: ``qkv`` (slices q, k, v) and ``o``.
+    """
+    lora = lora or {}
     t = x.shape[0]
-    q_gate = F.linear(x, w_q).view(t, num_heads, 2, head_dim)
+    q_gate = lora_linear_reference(x, w_q, lora.get("qkv"), 0).view(t, num_heads, 2, head_dim)
     q = partial_rope_reference(rmsnorm_reference(q_gate[:, :, 0], w_q_norm, eps), cos_sin_cache, positions)
-    k = F.linear(x, w_k).view(t, num_kv_heads, head_dim)
+    k = lora_linear_reference(x, w_k, lora.get("qkv"), 1).view(t, num_kv_heads, head_dim)
     k = partial_rope_reference(rmsnorm_reference(k, w_k_norm, eps), cos_sin_cache, positions)
-    v = F.linear(x, w_v).view(t, num_kv_heads, head_dim)
+    v = lora_linear_reference(x, w_v, lora.get("qkv"), 2).view(t, num_kv_heads, head_dim)
     out = sparse_attention_reference(q, k, v, selected_blocks, cu_seqlens, compress_ratio, indexer_budget)
     gated = (out.float() * torch.sigmoid(q_gate[:, :, 1].float())).to(x.dtype)
-    return F.linear(gated.reshape(t, num_heads * head_dim), w_o)
+    return lora_linear_reference(gated.reshape(t, num_heads * head_dim), w_o, lora.get("o"))
 
 
 def qsa_paged_layout(cu_seqlens: Tensor, compress_ratio: int, device: torch.device) -> dict:
@@ -740,8 +819,14 @@ def qsa_op(
     indexer_budget: int,
     mrope_section: Tuple[int, int, int],
     eps: float,
+    lora: Optional[Mapping[str, LoRAFactors]] = None,
+    lora_kernel: Optional[LoRAKernel] = None,
+    max_lora_rank: int = 0,
 ) -> Tensor:
     """Sparse attention (HF ``Qwen4ExpTextAttention``) on vLLM's NVFP4-KV, FP8-indexer prefill kernels.
+
+    ``lora`` holds per-request adapters on ``qkv`` (slices q, k, v) and ``o``. An engine started with LoRA
+    (``lora`` not None) projects the indexer in its own GEMM; without LoRA it shares the q/k/v GEMM.
 
     The kernel writes this micro-batch's keys and values to temporary paged caches in vLLM's cache formats and
     attends over them, as the engine does. The backward attends over the unquantized keys and values of the
@@ -766,14 +851,18 @@ def qsa_op(
     qkv_width = (2 * num_heads + 2 * num_kv_heads) * head_dim
     starts = cu_seqlens.to(torch.int32).contiguous()
     selected_blocks = []
+    plan = _LoRAPlan(lora, lora_kernel, max_lora_rank)
 
-    def kernel(inp, wq, wk, wv, wiqk, wqn, wkn, wiqn, wikn, wo):
+    def kernel(inp, wq, wk, wv, wiqk, wqn, wkn, wiqn, wikn, wo, *factors):
+        adapters = plan.unpack(factors)
         t, dev = inp.shape[0], inp.device
-        proj = _vllm_linear(inp, torch.cat([wq, wk, wv, wiqk], dim=0))
-        main_qkv = proj[:, :qkv_width].contiguous()
-        index_q, raw_keys = proj[:, qkv_width:].split(
-            [index_heads * index_head_dim, index_kv_heads * index_head_dim], dim=-1
-        )
+        if plan.enabled:
+            main_qkv = plan.linear(inp, torch.cat([wq, wk, wv], dim=0), adapters.get("qkv")).contiguous()
+            index_proj = _vllm_linear(inp, wiqk)
+        else:
+            proj = _vllm_linear(inp, torch.cat([wq, wk, wv, wiqk], dim=0))
+            main_qkv, index_proj = proj[:, :qkv_width].contiguous(), proj[:, qkv_width:]
+        index_q, raw_keys = index_proj.split([index_heads * index_head_dim, index_kv_heads * index_head_dim], dim=-1)
         layout = qsa_paged_layout(cu_seqlens, compress_ratio, dev)
         cache_head = nvfp4_kv_cache_full_dim(head_dim)
         kv_cache = torch.zeros(
@@ -890,9 +979,9 @@ def qsa_op(
             gate,
             force_single_query=False,
         )
-        return _vllm_linear(out.reshape(t, num_heads * head_dim), wo)
+        return plan.linear(out.reshape(t, num_heads * head_dim), wo, adapters.get("o"))
 
-    def reference(inp, wq, wk, wv, wiqk, wqn, wkn, wiqn, wikn, wo):
+    def reference(inp, wq, wk, wv, wiqk, wqn, wkn, wiqn, wikn, wo, *factors):
         return qsa_reference(
             inp,
             wq,
@@ -911,12 +1000,13 @@ def qsa_op(
             compress_ratio=compress_ratio,
             indexer_budget=indexer_budget,
             eps=eps,
+            lora=plan.unpack(factors),
         )
 
     return kernel_forward_reference_backward(
         kernel,
         reference,
-        (x, w_q, w_k, w_v, w_index_qk, w_q_norm, w_k_norm, w_index_q_norm, w_index_k_norm, w_o),
+        (x, w_q, w_k, w_v, w_index_qk, w_q_norm, w_k_norm, w_index_q_norm, w_index_k_norm, w_o, *plan.tensors),
     )
 
 
@@ -936,14 +1026,22 @@ def moe_reference(
     w_shared_expert_gate: Tensor,
     *,
     top_k: int,
+    lora: Optional[Mapping[str, LoRAFactors]] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """HF ``Qwen4ExpTextSparseMoeBlock``, unmerged: ``(routed, shared, shared_gate)``.
+
+    ``lora`` keys, on the shared expert only: ``shared_gate_up`` (slices gate, up) and ``shared_down``.
 
     The routing weights are the softmax over the ``top_k`` router logits. ``w_gate_up``: ``[E, 2 * I, C]`` with
     the gate rows first; ``w_down``: ``[E, C, I]``.
     """
+    lora = lora or {}
     t, hidden = x.shape
-    shared = F.linear(F.silu(F.linear(x, w_shared_gate)) * F.linear(x, w_shared_up), w_shared_down)
+    gate_up = lora.get("shared_gate_up")
+    shared_act = F.silu(lora_linear_reference(x, w_shared_gate, gate_up, 0)) * lora_linear_reference(
+        x, w_shared_up, gate_up, 1
+    )
+    shared = lora_linear_reference(shared_act, w_shared_down, lora.get("shared_down"))
     shared_gate = F.linear(x.float(), w_shared_expert_gate.float()).to(x.dtype)
 
     values, experts = torch.topk(F.linear(x, w_router).float(), k=top_k, dim=-1)
@@ -978,8 +1076,14 @@ def moe_op(
     w_shared_expert_gate: Tensor,
     *,
     top_k: int,
+    lora: Optional[Mapping[str, LoRAFactors]] = None,
+    lora_kernel: Optional[LoRAKernel] = None,
+    max_lora_rank: int = 0,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """MoE block on vLLM's BF16 TRT-LLM expert kernel with the fixed-order finalize.
+
+    ``lora`` holds per-request adapters on the shared expert: ``shared_gate_up`` (slices gate, up) and
+    ``shared_down``. vLLM has no LoRA path for the routed experts on this kernel.
 
     Returns ``(routed, shared, shared_gate)``. vLLM merges them inside the next gated-residual write; pass the
     triple to ``hc_combine_and_mix_op`` or ``hc_combine_op``.
@@ -1001,12 +1105,14 @@ def moe_op(
 
     num_experts, intermediate_size = w_down.shape[0], w_down.shape[-1]
     activation = activation_to_flashinfer_int(MoEActivation.SILU)
+    plan = _LoRAPlan(lora, lora_kernel, max_lora_rank)
 
-    def kernel(inp, wr, w13, w2, wsg, wsu, wsd, wseg):
-        gate_up = _vllm_linear(inp, torch.cat([wsg, wsu], dim=0))
+    def kernel(inp, wr, w13, w2, wsg, wsu, wsd, wseg, *factors):
+        adapters = plan.unpack(factors)
+        gate_up = plan.linear(inp, torch.cat([wsg, wsu], dim=0), adapters.get("shared_gate_up"))
         shared_act = gate_up.new_empty(gate_up.shape[:-1] + (gate_up.shape[-1] // 2,))
         torch.ops._C.silu_and_mul(shared_act, gate_up)
-        shared = _vllm_linear(shared_act, wsd)
+        shared = plan.linear(shared_act, wsd, adapters.get("shared_down"))
         shared_gate = _vllm_linear(inp, wseg)
 
         # The engine converts the expert weights to FlashInfer's block layout in place at load; the trainer
@@ -1044,13 +1150,23 @@ def moe_op(
         )
         return routed, shared, shared_gate
 
-    def reference(inp, wr, w13, w2, wsg, wsu, wsd, wseg):
-        return moe_reference(inp, wr, w13, w2, wsg, wsu, wsd, wseg, top_k=top_k)
+    def reference(inp, wr, w13, w2, wsg, wsu, wsd, wseg, *factors):
+        return moe_reference(inp, wr, w13, w2, wsg, wsu, wsd, wseg, top_k=top_k, lora=plan.unpack(factors))
 
     return kernel_forward_reference_backward(
         kernel,
         reference,
-        (x, w_router, w_gate_up, w_down, w_shared_gate, w_shared_up, w_shared_down, w_shared_expert_gate),
+        (
+            x,
+            w_router,
+            w_gate_up,
+            w_down,
+            w_shared_gate,
+            w_shared_up,
+            w_shared_down,
+            w_shared_expert_gate,
+            *plan.tensors,
+        ),
     )
 
 
