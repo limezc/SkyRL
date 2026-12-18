@@ -25,6 +25,19 @@ chunking. SkyRL does not apply the patch yet. Nothing in it has run on a GPU.
 | `qsa.py` | Keeps v0.36.0rc0: it has no CAKE small-batch decode branch for the source's guard. |
 | `layernorm_guard.py` | Keeps the source's 8 rows per block under batch-invariant mode (upstream: 1). |
 
+## Apply
+
+uv hardlinks installed files to its cache by default, so patching an environment in place also patches uv's cache
+and every other environment that shares those files. Build a separate environment with copied files, then patch it:
+
+```bash
+UV_LINK_MODE=copy UV_PROJECT_ENVIRONMENT=<env> uv sync --frozen --extra megatron --extra dev
+patch -p1 -d <env>/lib/python3.12/site-packages --dry-run < vllm-v0.36.0rc0-qwen4-bit-exact.patch
+patch -p1 -d <env>/lib/python3.12/site-packages < vllm-v0.36.0rc0-qwen4-bit-exact.patch
+```
+
+The new CUDA sources compile at first use and need `nvcc`.
+
 ## Checks run (CPU only)
 
 - The patch applies to the installed `vllm==0.36.0rc0` wheel without fuzz:
