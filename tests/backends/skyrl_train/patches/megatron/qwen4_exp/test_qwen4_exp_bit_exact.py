@@ -349,6 +349,7 @@ def _bit_exact_cfg(kv_cache_dtype="nvfp4", indexer_kv_dtype="fp8"):
     cfg.trainer.fused_lm_head_logprob = True
     cfg.trainer.fused_lm_head_logprob_backend = "vllm_bit_exact"
     cfg.trainer.policy.megatron_config.transformer_config_kwargs = {"qwen4_bit_exact": True}
+    cfg.generator.sampling_params.additional_kwargs = {"min_tokens": 0}
     cfg.generator.inference_engine.engine_init_kwargs = {
         "kv_cache_dtype": kv_cache_dtype,
         "attention_config": {"indexer_kv_dtype": indexer_kv_dtype},
@@ -372,6 +373,11 @@ def test_config_check_requires_the_nvfp4_kv_cache_and_the_bit_exact_lm_head(monk
     with pytest.raises(ValueError, match="vllm_bit_exact"):
         _validate_qwen4_bit_exact_cfg(cfg)
 
+    cfg = _bit_exact_cfg()
+    cfg.generator.sampling_params.additional_kwargs = None
+    with pytest.raises(ValueError, match="min_tokens=0"):
+        _validate_qwen4_bit_exact_cfg(cfg)
+
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT=1"):
         _validate_qwen4_bit_exact_cfg(_bit_exact_cfg())
@@ -379,3 +385,17 @@ def test_config_check_requires_the_nvfp4_kv_cache_and_the_bit_exact_lm_head(monk
     off = _bit_exact_cfg(kv_cache_dtype="auto")
     off.trainer.policy.megatron_config.transformer_config_kwargs = {}
     _validate_qwen4_bit_exact_cfg(off)
+
+
+def test_min_tokens_can_be_overridden_for_vllm():
+    from skyrl.backends.skyrl_train.inference_servers.engine_utils import (
+        get_vllm_sampling_params,
+    )
+    from skyrl.train.config import SkyRLTrainConfig
+
+    params = SkyRLTrainConfig().generator.sampling_params
+    assert get_vllm_sampling_params(params)["min_tokens"] == 1
+    params.additional_kwargs = {"min_tokens": 0, "temperature": 0.123}
+    out = get_vllm_sampling_params(params)
+    assert out["min_tokens"] == 0
+    assert out["temperature"] == params.temperature  # other typed keys still win over additional_kwargs

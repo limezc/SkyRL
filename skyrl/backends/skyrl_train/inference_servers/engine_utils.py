@@ -69,7 +69,7 @@ def get_vllm_sampling_params(sampling_params: Union[SamplingParams, DictConfig])
     if isinstance(sampling_params, DictConfig):
         exclude_keys = ["max_generate_length"]
         for key, value in sampling_params.items():
-            if key not in vllm_sampling_params and key not in exclude_keys:
+            if (key not in vllm_sampling_params or key == "min_tokens") and key not in exclude_keys:
                 # Convert OmegaConf ListConfig to regular list if needed
                 if isinstance(value, ListConfig):
                     value = list(value)
@@ -77,7 +77,9 @@ def get_vllm_sampling_params(sampling_params: Union[SamplingParams, DictConfig])
     else:
         if sampling_params.additional_kwargs is not None:
             for key, value in sampling_params.additional_kwargs.items():
-                if key not in vllm_sampling_params:
+                # ``min_tokens`` may be overridden: with min_tokens >= 1 vLLM masks the stop tokens for the first
+                # generated token, so that token's logprob is not the model's own.
+                if key not in vllm_sampling_params or key == "min_tokens":
                     vllm_sampling_params[key] = value
     return vllm_sampling_params
 

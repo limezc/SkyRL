@@ -17,6 +17,7 @@ from typing import Callable, Optional, Tuple
 import torch
 import torch.nn.functional as F
 from torch import Tensor
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from skyrl.backends.skyrl_train.kernels.bit_exact.vjp import (
     kernel_forward_reference_backward,
@@ -586,14 +587,17 @@ def sparse_attention_reference(
         length = end - start
         q_s, k_s, v_s = q[start:end], k[start:end], v[start:end]
         if length <= indexer_budget:
-            dense = F.scaled_dot_product_attention(
-                q_s.transpose(0, 1)[None],
-                k_s.transpose(0, 1)[None],
-                v_s.transpose(0, 1)[None],
-                is_causal=True,
-                scale=scale,
-                enable_gqa=heads != kv_heads,
-            )
+            # Not the cuDNN SDPA backend: it returns wrong output when a process maps two cuDNN versions, which
+            # the Megatron images do (#2636).
+            with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+                dense = F.scaled_dot_product_attention(
+                    q_s.transpose(0, 1)[None],
+                    k_s.transpose(0, 1)[None],
+                    v_s.transpose(0, 1)[None],
+                    is_causal=True,
+                    scale=scale,
+                    enable_gqa=heads != kv_heads,
+                )
             outs.append(dense[0].transpose(0, 1))
             continue
         for c0 in range(0, length, query_chunk):
