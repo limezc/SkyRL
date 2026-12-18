@@ -78,5 +78,7 @@ def test_lora_linear_is_close_to_the_fp32_math_and_its_gradient():
     torch.testing.assert_close(out.float(), ref, rtol=0.05, atol=0.05)
 
     g = torch.randn_like(ref)
+    # The gradients come back in BF16, and the LoRA-factor gradients sum over all tokens (values in the
+    # hundreds), so compare them by norm.
     for got, want in zip(torch.autograd.grad(out, (x, a, b), g.bfloat16()), torch.autograd.grad(ref, leaves, g)):
-        torch.testing.assert_close(got.float(), want, rtol=0.05, atol=0.05)
+        assert (got.float() - want).norm() / want.norm() < 1e-2
