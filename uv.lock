@@ -9758,6 +9758,7 @@ skyrl-train = [
     { name = "wandb" },
 ]
 tinker = [
+    { name = "aiohttp" },
     { name = "aiosqlite" },
     { name = "asyncpg" },
     { name = "fastapi", extra = ["standard"] },
@@ -9773,6 +9774,7 @@ tpu = [
 [package.metadata]
 requires-dist = [
     { name = "accelerate", marker = "extra == 'skyrl-train'" },
+    { name = "aiohttp", marker = "extra == 'tinker'" },
     { name = "aiosqlite", marker = "extra == 'tinker'" },
     { name = "alembic", marker = "extra == 'dev'" },
     { name = "asyncpg", marker = "extra == 'tinker'" },
