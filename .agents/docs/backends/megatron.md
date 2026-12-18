@@ -73,6 +73,22 @@ Megatron GPU tests need: `NVTE_FLASH_ATTN=0`
   and reader).
 - User docs for both: `docs/content/docs/examples/quantized_rollouts.mdx`.
 
+## Bit-exact trainer ops (`kernels/bit_exact/`)
+
+Ops whose forward value comes from the rollout kernel (vLLM with `VLLM_BATCH_INVARIANT=1`) and whose gradient
+comes from a PyTorch reference of the same math. No model uses them yet.
+
+- `vjp.py`: `kernel_forward_reference_backward(kernel_op, reference_op, inputs)`, the autograd node. The
+  reference runs in `backward` only, on the inputs that need a gradient.
+- `linear.py`: `bit_exact_linear` and `bit_exact_lora_linear`. The LoRA linear follows vLLM's order: base GEMM
+  rounded to the model dtype, then the in-place punica shrink + expand with `B` scaled at adapter load.
+- `vllm_kernels.py`: `init_vllm_batch_invariance` (process-wide: replaces the CUDA `softmax` / `log_softmax` /
+  `bmm` / `mean` kernels, pins NCCL to one channel), `vllm_linear`, `VLLMLoRAKernel` (vLLM's `PunicaWrapperGPU`
+  with every token on adapter slot 0).
+- Tests: `tests/backends/skyrl_train/kernels/test_bit_exact.py` (CPU, stand-in kernels) and
+  `tests/backends/skyrl_train/gpu/gpu_ci/test_bit_exact_linear.py` (GPU, needs `VLLM_BATCH_INVARIANT=1` and its
+  own process).
+
 ## LoRA adapter import (`lora.init_adapter_path`)
 
 - `skyrl/backends/skyrl_train/distributed/lora_import.py` (CPU, no megatron imports): parses a PEFT adapter
