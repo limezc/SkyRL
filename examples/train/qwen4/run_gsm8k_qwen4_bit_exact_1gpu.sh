@@ -9,7 +9,7 @@ set -x
 # (examples/train/qwen3_8_flash_next/make_slice.py --num-layers 4 --ple-vocab-base 2048); the 40-layer model does
 # not fit one GPU for training at TP = EP = 1.
 #
-# `max_num_seqs` sizes the engine's GDN chunk buffer pool (about 80 MB of GPU memory per request slot on the 40-layer
+# `max_num_seqs` sizes the engine's GDN chunk buffer pool (about 96 MiB of GPU memory per request slot on the 40-layer
 # model), so it is set to the number of concurrent requests that the engine must serve.
 #
 # Needs the patched vLLM of skyrl/backends/skyrl_train/patches/vllm/qwen4_bit_exact/ (see its README) in the

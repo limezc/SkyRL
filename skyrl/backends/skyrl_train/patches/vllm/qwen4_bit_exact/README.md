@@ -97,10 +97,29 @@ takes the buffer of a live request, and that request's decode output is wrong (g
 non-finite logprobs). Measured on the full model, one engine, 256 concurrent requests: about
 106,000 to 120,000 mismatching tokens per run with the pool of 128, and 0 with a pool of 512.
 
-This patch sizes the pool from `max_num_seqs`. A buffer costs about 80 MB over the 30 GDN layers,
-taken from the KV cache budget (about 40 GiB at `max_num_seqs=512`). Set `max_num_seqs` to the
-number of concurrent requests that the engine must serve. `VLLM_BI_GDN_CHUNK_POOL_SIZE` can raise
-the pool size, not lower it.
+This patch sizes the pool from `max_num_seqs`. `VLLM_BI_GDN_CHUNK_POOL_SIZE` can raise the pool
+size, not lower it. Engine warmup uses every request slot, so with the pool of 128 an engine with
+`max_num_seqs` above 128 gives wrong decode output from its first requests on.
+
+Measured with this patch on the full model, one engine per row, 0 mismatches and 0 non-finite
+logprobs in every phase:
+
+| engine | phases (concurrent requests) |
+|---|---|
+| `max_num_seqs=512` | 16, 256, 64, 256, 512, 16, then 6 rounds of 128 with staggered arrival |
+| `max_num_seqs=128` | 16, 256 at once (the scheduler queues the excess), 6 rounds of 128, 16 |
+| `max_num_seqs=256`, per-request LoRA | 16, 256, 64, 256 |
+
+A buffer costs about 96 MiB over the 30 GDN layers. vLLM's memory profiling does not count the pool,
+so the pool takes memory that the KV cache would use. Set `max_num_seqs` to the number of
+concurrent requests that the engine must serve.
+
+| `max_num_seqs` | KV cache at `gpu_memory_utilization=0.85` on one B200 |
+|---|---|
+| 128 | 1,316,864 tokens (69.2 GiB) |
+| 256 (LoRA engine) | 1,062,684 tokens (55.9 GiB) |
+| 512 | 615,082 tokens (32.3 GiB) |
+| 1024 (SkyRL's default) | The engine runs out of GPU memory during warmup. |
 
 ## Contents
 

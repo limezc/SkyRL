@@ -85,8 +85,8 @@ comes from a PyTorch reference of the same math.
   that skip the old-logprob forward (for example `dppo`) do not emit it: check that
   `minibatch_rollout_logprobs_abs_diff_max` is 0, or run with `policy_loss_type=regular`. GPU results are in
   `patches/vllm/qwen4_bit_exact/README.md`. Set `generator.inference_engine.max_num_seqs` to the number of
-  concurrent requests per engine: the patched engine keeps one GDN chunk buffer (about 80 MB) per request slot, and
-  SkyRL's default of 1024 leaves little memory for the KV cache.
+  concurrent requests per engine: the patched engine keeps one GDN chunk buffer (about 96 MiB) per request slot, and
+  with SkyRL's default of 1024 the engine runs out of GPU memory at startup.
 - Qwen4 bit-exact with LoRA follows `lora_config.merge_lora`. Merged: `bit_exact.py` merges each adapter into its
   base weight with the arithmetic of megatron-bridge's export (`_merge_single_adapter_weight`; for GDN `in_proj` the
   fused delta in the adapter dtype, split, then added). Per request (`merge_lora=false`): each adapted projection

@@ -629,6 +629,14 @@ def _validate_qwen4_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:
         raise ValueError(f"{name} needs generator.sampling_params.additional_kwargs.min_tokens=0, got {min_tokens!r}")
     if os.environ.get("VLLM_BATCH_INVARIANT") != "1":
         raise ValueError(f"{name} needs VLLM_BATCH_INVARIANT=1 in the launching environment")
+    # The patched engine keeps one GDN chunk buffer per request slot, outside the KV cache budget that vLLM profiles.
+    max_num_seqs = cfg.generator.inference_engine.max_num_seqs
+    if max_num_seqs > 512:
+        logger.warning(
+            f"{name}: generator.inference_engine.max_num_seqs={max_num_seqs} reserves one GDN chunk buffer per "
+            "request slot (about 96 MiB each on Qwen4-35B-A3B), and the engine can run out of GPU memory at "
+            "startup. Set max_num_seqs to the number of concurrent requests per engine."
+        )
 
 
 def validate_cfg(cfg: SkyRLTrainConfig):
