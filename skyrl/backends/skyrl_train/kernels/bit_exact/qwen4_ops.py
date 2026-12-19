@@ -11,6 +11,7 @@ Adapted from the ``megatron/qwen4-35b-a3b`` branch of https://github.com/vllm-pr
 (``experimental/lite/megatron/lite/model/qwen4/vllm_ops.py``).
 """
 
+import functools
 import math
 from typing import Callable, Mapping, NamedTuple, Optional, Tuple
 
@@ -152,11 +153,15 @@ def gated_delta_rule_reference(q: Tensor, k: Tensor, v: Tensor, g: Tensor, beta:
     return torch.stack(out)
 
 
-def _fla_gated_delta_rule(q: Tensor, k: Tensor, v: Tensor, g: Tensor, beta: Tensor) -> Tensor:
-    """``gated_delta_rule_reference`` on flash-linear-attention's chunked kernels (GPU, with a backward)."""
+def _fla_packed_gated_delta_rule(
+    q: Tensor, k: Tensor, v: Tensor, g: Tensor, beta: Tensor, cu_seqlens: Tensor, dtype: torch.dtype
+) -> Tensor:
+    """``gated_delta_rule_reference`` for all packed sequences in one call of flash-linear-attention's chunked
+    kernels (GPU, with a backward). The kernels take their inputs in ``dtype``, the activation dtype."""
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
-    out, _ = chunk_gated_delta_rule(q[None], k[None], v[None], g[None], beta[None], use_qk_l2norm_in_kernel=False)
+    q, k, v, g, beta = (x.to(dtype)[None] for x in (q, k, v, g, beta))
+    out, _ = chunk_gated_delta_rule(q, k, v, g, beta, cu_seqlens=cu_seqlens.long(), use_qk_l2norm_in_kernel=False)
     return out[0]
 
 
@@ -166,13 +171,14 @@ def _l2norm(x: Tensor, eps: float = 1e-6) -> Tensor:
 
 def _causal_depthwise_conv(x: Tensor, weight: Tensor, cu_seqlens: Tensor, dilation: int = 1) -> Tensor:
     """SiLU of a causal depthwise conv over each packed sequence. ``x``: ``[T, C]``, ``weight``: ``[C, 1, K]``."""
-    pad = (weight.shape[-1] - 1) * dilation
-    bounds = cu_seqlens.tolist()
-    out = []
-    for start, end in zip(bounds[:-1], bounds[1:]):
-        seq = F.pad(x[start:end].float().T[None], (pad, 0))
-        out.append(F.silu(F.conv1d(seq, weight.float(), dilation=dilation, groups=x.shape[-1]))[0].T)
-    return torch.cat(out, dim=0)
+    t, taps = x.shape[0], weight.shape[-1]
+    cu_seqlens = cu_seqlens.to(x.device).long()
+    starts = torch.repeat_interleave(cu_seqlens[:-1], cu_seqlens.diff())
+    # Tap j of token i reads token i - (K - 1 - j) * dilation, or zero before the start of the sequence.
+    back = (taps - 1 - torch.arange(taps, device=x.device)) * dilation
+    source = torch.arange(t, device=x.device)[:, None] - back[None, :]
+    window = x.float()[source.clamp(min=0)] * (source >= starts[:, None])[:, :, None]
+    return F.silu(torch.einsum("tkc,ck->tc", window, weight.float()[:, 0, :]))
 
 
 def gdn_reference(
@@ -194,11 +200,15 @@ def gdn_reference(
     head_v_dim: int,
     eps: float,
     delta_rule: Callable[[Tensor, Tensor, Tensor, Tensor, Tensor], Tensor] = gated_delta_rule_reference,
+    packed_delta_rule: Optional[Callable[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor], Tensor]] = None,
     lora: Optional[Mapping[str, LoRAFactors]] = None,
 ) -> Tensor:
     """HF ``Qwen4ExpTextGatedDeltaNet`` on packed tokens: projections, short conv, delta rule, gated norm.
 
     ``lora`` keys: ``qkvz`` (slices qkv, z), ``ba`` (slices b, a), ``out``.
+
+    ``delta_rule`` runs on one sequence. ``packed_delta_rule`` replaces it when given: it takes the tensors of
+    all sequences and ``cu_seqlens``.
     """
     lora = lora or {}
     t = x.shape[0]
@@ -212,10 +222,13 @@ def gdn_reference(
     g = -a_log.float().exp() * F.softplus(lora_linear_reference(x, w_a, lora.get("ba"), 1).float() + dt_bias.float())
     beta = torch.sigmoid(lora_linear_reference(x, w_b, lora.get("ba"), 0).float())
 
-    bounds = cu_seqlens.tolist()
-    core = torch.cat(
-        [delta_rule(q[s:e], k[s:e], v[s:e], g[s:e], beta[s:e]) for s, e in zip(bounds[:-1], bounds[1:])], dim=0
-    ).float()
+    if packed_delta_rule is not None:
+        core = packed_delta_rule(q, k, v, g, beta, cu_seqlens).float()
+    else:
+        bounds = cu_seqlens.tolist()
+        core = torch.cat(
+            [delta_rule(q[s:e], k[s:e], v[s:e], g[s:e], beta[s:e]) for s, e in zip(bounds[:-1], bounds[1:])], dim=0
+        ).float()
     normed = core * torch.rsqrt(_mean_square(core) + eps) * w_norm.float()
     z = lora_linear_reference(x, w_z, lora.get("qkvz"), 1)
     gated = normed * torch.sigmoid(z.float().view(t, num_v_heads, head_v_dim))
@@ -489,8 +502,8 @@ def gdn_op(
         x: ``[T, C]`` sub-layer input.
         w_qkv, w_z, w_b, w_a: The four input projections. vLLM packs them as ``[qkv; z]`` and ``[b; a]``.
         w_conv: ``[2 * key_dim + value_dim, 1, K]`` short conv weight.
-        delta_rule_reference: The delta rule the backward differentiates. Defaults to
-            flash-linear-attention's chunked kernel.
+        delta_rule_reference: The delta rule the backward differentiates, for one sequence. Defaults to
+            flash-linear-attention's chunked kernel on all sequences, in the dtype of ``x``.
     """
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -581,7 +594,11 @@ def gdn_op(
             wnorm,
             wout,
             cu_seqlens,
-            delta_rule=delta_rule_reference or _fla_gated_delta_rule,
+            **(
+                dict(delta_rule=delta_rule_reference)
+                if delta_rule_reference is not None
+                else dict(packed_delta_rule=functools.partial(_fla_packed_gated_delta_rule, dtype=inp.dtype))
+            ),
             lora=plan.unpack(factors),
             **geometry,
         )
