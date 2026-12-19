@@ -85,11 +85,17 @@ def lora_linear_reference(x: Tensor, weight: Tensor, factors: Optional[LoRAFacto
 # ------------------------------------------------------------------------------------------------
 
 
+def _mean_square(x: Tensor) -> Tensor:
+    """``mean(x^2)`` over the last dim, kept. It uses ``sum``: batch-invariant mode replaces the CUDA ``mean``
+    with a slower fixed-order kernel, and the references do not need that order."""
+    return x.square().sum(dim=-1, keepdim=True) / x.shape[-1]
+
+
 def grouped_rmsnorm_reference(x: Tensor, weight: Tensor, eps: float, hc_count: int) -> Tensor:
     """Per-stream ``x * rsqrt(mean(x^2) + eps) * (1 + w)`` over ``hc_count`` streams of ``[T, n*C]``."""
     t, d = x.shape
     xf = x.float().view(t, hc_count, d // hc_count)
-    out = xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
+    out = xf * torch.rsqrt(_mean_square(xf) + eps)
     return (out * (1.0 + weight.float().view(1, hc_count, -1))).view(t, d).to(x.dtype)
 
 
@@ -116,7 +122,7 @@ def hc_mix_reference(
     low = F.linear(xn, w_down).float() / float(hc_count)
     low = (low * torch.sigmoid(low)).to(xn.dtype)
     gate = torch.sigmoid(F.linear(low, w_up).float().view(t, hc_count, -1))
-    mixed = (gate * xn.float().view(t, hc_count, -1)).mean(dim=1).to(xn.dtype)
+    mixed = ((gate * xn.float().view(t, hc_count, -1)).sum(dim=1) / hc_count).to(xn.dtype)
     return mixed, (F.linear(xn, w_inject) if w_inject is not None else None)
 
 
@@ -210,7 +216,7 @@ def gdn_reference(
     core = torch.cat(
         [delta_rule(q[s:e], k[s:e], v[s:e], g[s:e], beta[s:e]) for s, e in zip(bounds[:-1], bounds[1:])], dim=0
     ).float()
-    normed = core * torch.rsqrt(core.square().mean(dim=-1, keepdim=True) + eps) * w_norm.float()
+    normed = core * torch.rsqrt(_mean_square(core) + eps) * w_norm.float()
     z = lora_linear_reference(x, w_z, lora.get("qkvz"), 1)
     gated = normed * torch.sigmoid(z.float().view(t, num_v_heads, head_v_dim))
     return lora_linear_reference(gated.reshape(t, val_dim).to(w_out.dtype), w_out, lora.get("out"))
@@ -236,9 +242,7 @@ def ple_reference(
     h = d // hc_count
 
     def norm(z: Tensor, weight: Tensor) -> Tensor:
-        return (
-            z * torch.rsqrt(z.square().mean(dim=-1, keepdim=True) + eps) * (1.0 + weight.float().view(1, hc_count, h))
-        )
+        return z * torch.rsqrt(_mean_square(z) + eps) * (1.0 + weight.float().view(1, hc_count, h))
 
     key = F.linear(ngram_embedding, w_key).float().view(t, hc_count, h)
     value = F.linear(ngram_embedding, w_value).float().view(t, 1, h)
@@ -597,7 +601,7 @@ _KV_PAGE_SIZE = 16
 def rmsnorm_reference(x: Tensor, weight: Tensor, eps: float) -> Tensor:
     """``x * rsqrt(mean(x^2) + eps) * (1 + w)`` over the last dim."""
     xf = x.float()
-    return (xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps) * (1.0 + weight.float())).to(x.dtype)
+    return (xf * torch.rsqrt(_mean_square(xf) + eps) * (1.0 + weight.float())).to(x.dtype)
 
 
 def rope_cos_sin_cache(num_positions: int, rotary_dim: int, theta: float, device: torch.device) -> Tensor:
@@ -1074,6 +1078,37 @@ def moe_reference(
 
 
 _MOE_PERMUTE_CACHE: dict = {}
+_MOE_BLOCK_BYTES = 128
+
+
+def _moe_block_layout(w_gate_up: Tensor, w_down: Tensor) -> Tuple[Tensor, Tensor]:
+    """Copies of the expert weights in FlashInfer's TRT-LLM block layout: ``[E, blocks, rows, block]``.
+
+    Same bytes as vLLM's ``convert_moe_weights_to_flashinfer_trtllm_block_layout``, which converts one expert
+    at a time in place. This one moves all experts with one ``index_select`` per weight and leaves the inputs
+    as they are.
+    """
+    from flashinfer.fused_moe.core import (
+        _maybe_get_cached_w3_w1_permute_indices,
+        get_w2_permute_indices_with_cache,
+    )
+
+    cache = _MOE_PERMUTE_CACHE.setdefault(w_gate_up.device, {})
+
+    def convert(weight: Tensor, rows_order: Tensor) -> Tensor:
+        experts, rows, _ = weight.shape
+        blocks = weight.contiguous().view(torch.uint8).view(experts, rows, -1, _MOE_BLOCK_BYTES).permute(0, 2, 1, 3)
+        return blocks.index_select(2, rows_order.to(weight.device)).view(weight.dtype)
+
+    gate_up_bytes = w_gate_up[0].view(torch.uint8)
+    rows = gate_up_bytes.shape[0]
+    # FlashInfer's order has the up rows first; these weights have the gate rows first.
+    gate_up_order = (
+        _maybe_get_cached_w3_w1_permute_indices(cache, gate_up_bytes, _MOE_BLOCK_BYTES, is_gated_act_gemm=True)
+        + rows // 2
+    ) % rows
+    down_order = get_w2_permute_indices_with_cache(cache, w_down[0].view(torch.uint8), _MOE_BLOCK_BYTES)
+    return convert(w_gate_up, gate_up_order), convert(w_down, down_order)
 
 
 def moe_op(
@@ -1105,10 +1140,6 @@ def moe_op(
     from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
         bi_trtllm_moe_finalize,
         convert_flashinfer_moe_output,
-        view_as_block_major_k,
-    )
-    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
-        convert_moe_weights_to_flashinfer_trtllm_block_layout,
     )
     from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
         activation_to_flashinfer_int,
@@ -1131,19 +1162,16 @@ def moe_op(
         shared = plan.linear(shared_act, wsd, adapters.get("shared_down"))
         shared_gate = _vllm_linear(inp, wseg)
 
-        # The engine converts the expert weights to FlashInfer's block layout in place at load; the trainer
-        # converts a copy on every call, because its weights change.
-        w13_block, w2_block = w13.clone(), w2.clone()
-        convert_moe_weights_to_flashinfer_trtllm_block_layout(
-            _MOE_PERMUTE_CACHE.setdefault(w13.device, {}), w13_block, w2_block, is_gated_act_gemm=True
-        )
+        # The engine converts the expert weights to FlashInfer's block layout in place at load. The trainer's
+        # weights can change, so it builds a converted copy on every call.
+        w13_block, w2_block = _moe_block_layout(w13, w2)
         unfinalized = convert_flashinfer_moe_output(
             flashinfer.fused_moe.trtllm_bf16_moe(
                 routing_logits=_vllm_linear(inp, wr),
                 routing_bias=None,
                 hidden_states=inp,
-                gemm1_weights=view_as_block_major_k(w13_block),
-                gemm2_weights=view_as_block_major_k(w2_block),
+                gemm1_weights=w13_block,
+                gemm2_weights=w2_block,
                 num_experts=num_experts,
                 top_k=top_k,
                 n_group=None,
