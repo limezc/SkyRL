@@ -50,6 +50,9 @@ class VLLMLoRAKernel:
     Builds the same ``PunicaWrapperGPU`` a vLLM worker builds and maps all tokens to adapter slot 0.
     ``max_lora_rank`` must equal the engines' ``max_lora_rank``: the kernels' launch config depends on
     the stacked factor shapes.
+
+    vLLM caches kernel arguments per factor address and never drops them. An engine's factors keep their
+    addresses. The trainer's factors are new tensors in each forward, so each call drops its own entries.
     """
 
     def __init__(self, device: torch.device, max_lora_rank: int, max_tokens: int = 8192):
@@ -87,5 +90,12 @@ class VLLMLoRAKernel:
         lora_b_stacked: Tuple[Tensor, ...],
         output_slices: Tuple[int, ...],
     ) -> None:
+        from vllm.lora.ops.triton_ops import utils as lora_utils
+
         self._map_tokens(x.shape[0])
-        self._wrapper.add_lora_linear(y, x, lora_a_stacked, lora_b_stacked, 1.0, output_slices)
+        try:
+            self._wrapper.add_lora_linear(y, x, lora_a_stacked, lora_b_stacked, 1.0, output_slices)
+        finally:
+            # The cache entries hold the factors (or their addresses), which do not outlive this call.
+            lora_utils._LORA_A_PTR_DICT.pop(tuple(t.data_ptr() for t in lora_a_stacked), None)
+            lora_utils._LORA_B_PTR_DICT.pop(tuple(t.data_ptr() for t in lora_b_stacked), None)

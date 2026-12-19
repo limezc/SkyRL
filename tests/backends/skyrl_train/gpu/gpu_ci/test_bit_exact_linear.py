@@ -82,3 +82,17 @@ def test_lora_linear_is_close_to_the_fp32_math_and_its_gradient():
     # hundreds), so compare them by norm.
     for got, want in zip(torch.autograd.grad(out, (x, a, b), g.bfloat16()), torch.autograd.grad(ref, leaves, g)):
         assert (got.float() - want).norm() / want.norm() < 1e-2
+
+
+@pytest.mark.parametrize("slice_sizes", [(OUT,), (1024, 1024, 2048)])
+def test_lora_kernel_leaves_no_entry_in_the_vllm_pointer_caches(slice_sizes):
+    from vllm.lora.ops.triton_ops import utils as lora_utils
+
+    x, w = _randn(64, IN, seed=0), _randn(OUT, IN, seed=1, scale=0.02)
+    kernel = VLLMLoRAKernel(torch.device("cuda"), max_lora_rank=RANK)
+    before = len(lora_utils._LORA_A_PTR_DICT), len(lora_utils._LORA_B_PTR_DICT)
+    for step in range(3):
+        lora_a = [_randn(RANK, IN, seed=10 + i + step, scale=0.02) for i in range(len(slice_sizes))]
+        lora_b = [_randn(s, RANK, seed=20 + i + step, scale=0.02) for i, s in enumerate(slice_sizes)]
+        bit_exact_lora_linear(x, w, lora_a, lora_b, 2.0, lora_kernel=kernel)
+    assert (len(lora_utils._LORA_A_PTR_DICT), len(lora_utils._LORA_B_PTR_DICT)) == before
