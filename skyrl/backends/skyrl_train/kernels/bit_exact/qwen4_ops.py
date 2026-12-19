@@ -1056,20 +1056,20 @@ def moe_reference(
         experts = experts.long()
         experts = torch.where((experts >= 0).all(dim=-1, keepdim=True), experts, own_experts)
         values = logits.gather(-1, experts)
-    weights = torch.softmax(values, dim=-1).flatten()
-    tokens = torch.arange(t, device=x.device)[:, None].expand(t, top_k).flatten()
-    order = torch.argsort(experts.flatten())
-    tokens, weights = tokens[order], weights[order]
-    expert_ids, counts = torch.unique_consecutive(experts.flatten()[order], return_counts=True)
-
-    routed = torch.zeros((t, hidden), dtype=torch.float32, device=x.device)
-    offset = 0
-    for expert, count in zip(expert_ids.tolist(), counts.tolist()):
-        rows = tokens[offset : offset + count]
-        gate, up = F.linear(x.index_select(0, rows), w_gate_up[expert]).chunk(2, dim=-1)
-        out = F.linear(F.silu(gate) * up, w_down[expert]).float()
-        routed = routed.index_add(0, rows, out * weights[offset : offset + count, None])
-        offset += count
+    weights = torch.softmax(values, dim=-1)
+    # Group the (token, expert) pairs by expert, run one GEMM pair per expert, and put the results back in
+    # pair order. One gather, one split and one concatenation keep the autograd graph independent of the
+    # number of experts apart from the GEMMs themselves.
+    order = torch.argsort(experts.flatten(), stable=True)
+    counts = torch.bincount(experts.flatten(), minlength=w_down.shape[0]).tolist()
+    grouped = x.index_select(0, torch.div(order, top_k, rounding_mode="floor")).split(counts)
+    outs = []
+    for expert, rows in enumerate(grouped):
+        if rows.shape[0]:
+            gate, up = F.linear(rows, w_gate_up[expert]).chunk(2, dim=-1)
+            outs.append(F.linear(F.silu(gate) * up, w_down[expert]))
+    pairs = torch.cat(outs).index_select(0, torch.argsort(order)).float().view(t, top_k, hidden)
+    routed = (pairs * weights[:, :, None]).sum(dim=1)
     return routed.to(x.dtype), shared, shared_gate
 
 
