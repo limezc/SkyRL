@@ -243,6 +243,10 @@ class HFModelWrapper(nn.Module):
                     quantization_config=nf4_config,
                     torch_dtype=torch.bfloat16 if bf16 else torch.float32,
                     device_map=device_map,
+                    # transformers >=5.26 swaps in Hub kernels (Liger RMSNorm, rotary) by default. Only this
+                    # rank-0 path would get them, not the meta-init ranks, so the ranks would compute with
+                    # different numerics. Keep the plain torch modules on every rank.
+                    use_kernels=False,
                 )
 
             # gpt oss
@@ -717,6 +721,7 @@ def get_llm_for_sequence_regression(
             torch_dtype=torch.bfloat16 if bf16 else torch.float32,
             quantization_config=nf4_config,
             device_map=device_map,
+            use_kernels=False,  # see HFModelWrapper: Hub kernels would apply only on the from_pretrained rank
             **kwargs,
         )
 
