@@ -216,6 +216,9 @@ async def test_megatron_policy_weight_sync(
             cfg.trainer.mtp.enabled = True
             cfg.trainer.policy.megatron_config.mtp_num_layers = None  # zeroed by the first validate_cfg
             cfg.trainer.policy.inference_only_init = True  # no optimizer, so the 7B fits the CI GPUs
+            # Each engine has its own GPU. At the default 0.8, vLLM 0.35 leaves 0.21 GiB of KV cache next to the
+            # 14.6 GiB model on a 22 GiB L4, and max_model_len 2048 needs 0.29 GiB.
+            cfg.generator.inference_engine.gpu_memory_utilization = 0.9
             cfg.generator.inference_engine.engine_init_kwargs = {
                 "max_model_len": 2048,
                 "worker_extension_cls": f"{MtpFingerprintWorker.__module__}.MtpFingerprintWorker",

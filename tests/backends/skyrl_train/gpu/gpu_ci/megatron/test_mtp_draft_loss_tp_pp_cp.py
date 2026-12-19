@@ -37,6 +37,7 @@ import tempfile
 from collections import defaultdict
 
 import pytest
+import ray
 import torch
 from megatron.core import dist_checkpointing, tensor_parallel
 from megatron.core import parallel_state as mpu
@@ -393,7 +394,13 @@ def training_step(request, module_scoped_ray_init_fixture):
     if torch.cuda.device_count() < WORLD_SIZE:
         pytest.skip(f"needs {WORLD_SIZE} GPUs on one node; only {torch.cuda.device_count()} present")
     backend = request.param
-    results = run_on_one_node(functools.partial(_training_step_rank, attention_backend=backend), WORLD_SIZE)
+    try:
+        results = run_on_one_node(functools.partial(_training_step_rank, attention_backend=backend), WORLD_SIZE)
+    except ray.exceptions.RayTaskError as e:
+        # Transformer Engine has no fused attention backend for these inputs on some GPUs (the L4 CI nodes).
+        if backend == AttnBackend.fused and "No dot product attention backend is available" in str(e):
+            pytest.skip(f"Transformer Engine has no fused attention backend on {torch.cuda.get_device_name(0)}")
+        raise
     ref = results[0]["reference"]
     print(f"\n===== {backend.name} reference (TP=PP=CP=1): loss {ref['loss']}, {ref['num_tokens']} tokens =====")
     for case, r in ref["tp1"]["skyrl"].items():
