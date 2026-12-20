@@ -649,9 +649,11 @@ def test_mtp_hard_label_loss_matches_process_mtp_loss(parity, layout, head, chun
     # Same per-token CE and loss, in fp32.
     assert r["per_token_ce_max_abs_diff"] < 1e-5, r
     assert r["loss_abs_diff"] < 1e-5 and r["loss_rel_diff"] < 1e-6, r
-    # Same gradient on the MTP layer's own parameters, once Megatron's scale is divided out. At TP>1 the
-    # cross-rank reductions reorder fp32 sums: the worst tensor's max diff reaches ~1.4e-5 (L2 ~2.6e-6).
-    grad_tol = 1e-5 if parity["tp"] == 1 else 5e-5
+    # Same gradient on the MTP layer's own parameters, once Megatron's scale is divided out. The loss is bitwise
+    # equal; the gradient differs by fp32 summation order, which depends on the GPU type and, at TP>1, on the
+    # cross-rank reductions. Worst tensor's max diff seen: 4.2e-5 on H100 (TP=1), 2.9e-4 on L4 (TP=2), with a
+    # global L2 diff of at most 3.5e-5. A wrong mask, target shift or scale moves it by O(1).
+    grad_tol = 1e-3
     assert r["mtp_grad_max_rel_diff"] < grad_tol, r
     assert r["mtp_grad_max_rel_diff_vs_detach"] < grad_tol, r
 

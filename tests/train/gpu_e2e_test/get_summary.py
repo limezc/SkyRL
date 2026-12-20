@@ -20,6 +20,13 @@ def main() -> int:
     parser.add_argument("--project_name", type=str, required=True)
     parser.add_argument("--wait_for_finished", action="store_true")
     parser.add_argument(
+        "--done_frac_key",
+        type=str,
+        default=None,
+        help="With --wait_for_finished: read the metrics from the last history row where this key is >= 1.0 "
+        "(e.g. tinker-cookbook's 'progress/done_frac'), for runs that do not log trainer/global_step.",
+    )
+    parser.add_argument(
         "--asserts",
         nargs="+",
         type=str,
@@ -27,6 +34,8 @@ def main() -> int:
         help="Assertions such as 'eval/all/avg_score >= 0.72'.",
     )
     args = parser.parse_args()
+    if args.done_frac_key and not args.wait_for_finished:
+        parser.error("--done_frac_key requires --wait_for_finished")
     assertions = [assertion.strip().split() for assertion in args.asserts]
     metric_names = [name for name, _, _ in assertions]
 
@@ -43,7 +52,19 @@ def main() -> int:
         if matched_run is not None and matched_run.state in {"failed", "crashed", "killed"}:
             raise ValueError(f"Run {args.run_name} ended with state {matched_run.state}")
 
-        if matched_run is not None and matched_run.state == "finished":
+        if matched_run is not None and matched_run.state == "finished" and args.done_frac_key:
+            metric_rows = matched_run.scan_history(keys=[args.done_frac_key, *metric_names], use_cache=False)
+            final_rows = [
+                row
+                for row in metric_rows
+                if row.get(args.done_frac_key) is not None
+                and row[args.done_frac_key] >= 1.0
+                and all(row.get(name) is not None for name in metric_names)
+            ]
+            if final_rows:
+                metric_values = final_rows[-1]
+                break
+        elif matched_run is not None and matched_run.state == "finished":
             step_rows = matched_run.scan_history(
                 keys=["trainer/global_step", "trainer/total_training_steps"], use_cache=False
             )

@@ -1456,6 +1456,10 @@ class FullyAsyncConfig(BaseConfig):
     """Wall-clock seconds generation stays paused to stand in for the (skipped) weight broadcast.
     0.0 = pause then immediately resume."""
 
+    overlap_model_startup: bool = True
+    """Start training models while managed inference servers warm up on separate GPUs.
+    Disable for custom trainer factories that own model initialization or use a custom optimizer schedule."""
+
 
 # ---------------------------------------------------------------------------
 # Sampling / Chat Template
@@ -1670,6 +1674,9 @@ class InferenceEngineConfig(BaseConfig):
     ``min_p=0.0``). Rows are the plain top-k, so the sampled token may be outside its row. Member logprobs are
     the sampler's processed ones, which are the policy's own at temperature 1. ``None`` records the sampler's
     own support, bounded by ``sampling_params.top_k``, for sample-support replay."""
+    enable_return_sample_support_logprobs: bool = False
+    """Also return each captured member's sampler logprob. Requires ``enable_return_sample_support_set``.
+    Score centering turns it on regardless."""
     max_num_batched_tokens: int = 8192
     """vLLM continuous-batching parameter: maximum number of tokens to pack into a batch."""
     enforce_eager: bool = False
@@ -2418,6 +2425,15 @@ class SkyRLTrainConfig(BaseConfig):
             if algorithm.enable_score_centering and reason is not None:
                 raise ValueError(reason)
             algorithm.enable_score_centering = reason is None
+
+        if (
+            self.generator.inference_engine.enable_return_sample_support_logprobs
+            and not self.generator.inference_engine.enable_return_sample_support_set
+        ):
+            raise ValueError(
+                "generator.inference_engine.enable_return_sample_support_logprobs requires "
+                "enable_return_sample_support_set"
+            )
 
         # Eval requests opt out of capture and do not use these constraints.
         if self.generator.inference_engine.enable_return_sample_support_set:

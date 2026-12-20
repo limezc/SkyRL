@@ -118,6 +118,8 @@ def _distributed_main():
                 hf_export_config=SimpleNamespace(distributed_save=False, save_every_n_ranks=1)
             ),
             strategy=SimpleNamespace(save_hf_model=lambda bridge, m, *args, **kwargs: exported.append(weights(m))),
+            # save_hf_model passes the export dtype on; None keeps the stored dtype.
+            _hf_export_dtype=lambda: None,
         )
         MegatronWorker.save_hf_model(worker, "unused", tokenizer=None)
         (after,) = exported

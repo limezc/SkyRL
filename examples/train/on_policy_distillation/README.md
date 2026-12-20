@@ -54,7 +54,7 @@ Every OPD field is documented in `skyrl/train/opd/config.py`.
 - `opd/adv_rl_abs_mean`, `opd/adv_opd_abs_mean`: the scale of the reward term and the teacher term, for
   tuning `kl_coef` when `trainer.algorithm.opd.use_task_reward=true`.
 - `opd/teacher_time_exposed`: seconds the step waited on the teacher after the last rollout came back.
-- `opd/teacher_time_per_group_mean`: mean time to score one prompt's group.
+- `opd/teacher_time_per_row_mean`: mean time to score one prompt's group.
 
 ## Caveats
 

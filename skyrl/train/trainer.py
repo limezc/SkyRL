@@ -3,6 +3,7 @@ import math
 import os
 import shutil
 from collections import defaultdict
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -11,7 +12,7 @@ import numpy as np
 import torch
 from jaxtyping import Float
 from loguru import logger
-from ray.util.placement_group import placement_group
+from ray.util.placement_group import placement_group, remove_placement_group
 from tqdm import tqdm
 from transformers import AutoTokenizer
 
@@ -107,6 +108,200 @@ from skyrl.train.utils.trainer_utils import (
 from skyrl.train.utils.trajectory_logging import TrajectoryLogger, pretty_print_example
 from skyrl.train.utils.utils import ResolvedPlacementGroup, configure_ray_worker_logging
 from skyrl.train.utils.vllm_metrics_scraper import VLLMMetricsScraper
+
+
+def start_model_groups(
+    cfg, colocate_pg, pad_token_id, total_training_steps, PolicyWorker, CriticWorker, RefWorker, startup
+):
+    """Initialize training actors independently of the sampler and its router."""
+
+    def new_group(*args, **kwargs):
+        group = PPORayActorGroup(*args, **kwargs)
+        startup.callback(group.shutdown)
+        return group
+
+    pg = None
+
+    use_ref_model = cfg.trainer.algorithm.use_kl_loss or cfg.trainer.algorithm.use_kl_in_reward
+
+    if cfg.trainer.placement.colocate_all:
+        num_policy_gpus = cfg.trainer.placement.policy_num_gpus_per_node * cfg.trainer.placement.policy_num_nodes
+        num_critic_gpus = cfg.trainer.placement.critic_num_gpus_per_node * cfg.trainer.placement.critic_num_nodes
+        num_ref_gpus = cfg.trainer.placement.ref_num_gpus_per_node * cfg.trainer.placement.ref_num_nodes
+        ie_cfg = cfg.generator.inference_engine
+        num_rollout_gpus = (
+            ie_cfg.num_engines * ie_cfg.tensor_parallel_size * ie_cfg.pipeline_parallel_size * ie_cfg.data_parallel_size
+        )
+        assert (
+            num_policy_gpus == num_rollout_gpus
+        ), "num_policy_gpus and num_rollout_gpus must be the same when colocating all models"
+        pg = colocate_pg
+
+        policy_model = new_group(
+            cfg.trainer,
+            cfg.trainer.placement.policy_num_nodes,
+            cfg.trainer.placement.policy_num_gpus_per_node,
+            PolicyWorker,
+            pg=pg,
+            num_gpus_per_actor=0.2 if pg else 1,
+            colocate_all=True,
+            sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
+            record_memory=cfg.trainer.policy.record_memory,
+        )
+        if use_ref_model:
+            assert (
+                num_policy_gpus == num_ref_gpus
+            ), "num_policy_gpus and num_ref_gpus must be the same when colocating policy and ref model"
+            ref_model = new_group(
+                cfg.trainer,
+                cfg.trainer.placement.ref_num_nodes,
+                cfg.trainer.placement.ref_num_gpus_per_node,
+                RefWorker,
+                pg=pg,
+                num_gpus_per_actor=0.2 if pg else 1,
+                colocate_all=True,
+                sequence_parallel_size=cfg.trainer.ref.sequence_parallel_size,
+            )
+        else:
+            ref_model = None
+
+        if cfg.trainer.critic.model.path:
+            assert (
+                num_policy_gpus == num_critic_gpus
+            ), "num_policy_gpus and num_critic_gpus must be the same when colocating policy and critic model"
+            critic_model = new_group(
+                cfg.trainer,
+                cfg.trainer.placement.critic_num_nodes,
+                cfg.trainer.placement.critic_num_gpus_per_node,
+                CriticWorker,
+                pg=pg,
+                num_gpus_per_actor=0.2,
+                colocate_all=True,
+                sequence_parallel_size=cfg.trainer.critic.sequence_parallel_size,
+            )
+        else:
+            critic_model = None
+
+    else:
+        if cfg.trainer.placement.colocate_policy_ref and use_ref_model:
+            assert (
+                cfg.trainer.placement.policy_num_nodes == cfg.trainer.placement.ref_num_nodes
+                and cfg.trainer.placement.policy_num_gpus_per_node == cfg.trainer.placement.ref_num_gpus_per_node
+            ), "num_nodes and num_gpus_per_node must be the same when colocate policy and ref model."
+
+            bundles = [
+                {
+                    "GPU": cfg.trainer.placement.policy_num_gpus_per_node,
+                    "CPU": cfg.trainer.placement.policy_num_gpus_per_node,
+                }
+                for _ in range(cfg.trainer.placement.policy_num_nodes)
+            ]
+            raw_pg = placement_group(bundles, strategy="PACK")
+            get_ray_pg_ready_with_timeout(raw_pg, timeout=SKYRL_RAY_PG_TIMEOUT_IN_S)
+            startup.callback(remove_placement_group, raw_pg)
+            pg = ResolvedPlacementGroup(raw_pg)
+
+        policy_model = new_group(
+            cfg.trainer,
+            cfg.trainer.placement.policy_num_nodes,
+            cfg.trainer.placement.policy_num_gpus_per_node,
+            PolicyWorker,
+            pg=pg,
+            num_gpus_per_actor=0.75 if pg else 1,
+            colocate_all=False,
+            sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
+        )
+        if use_ref_model:
+            ref_model = new_group(
+                cfg.trainer,
+                cfg.trainer.placement.ref_num_nodes,
+                cfg.trainer.placement.ref_num_gpus_per_node,
+                RefWorker,
+                pg=pg,
+                num_gpus_per_actor=0.25 if pg else 1,
+                colocate_all=False,
+                sequence_parallel_size=cfg.trainer.ref.sequence_parallel_size,
+            )
+            if pg is not None:
+                # The shared policy/ref placement group `pg` is set only when colocate_policy_ref is enabled
+                logger.info(
+                    "Colocating policy and ref on the same GPUs across "
+                    f"{cfg.trainer.placement.policy_num_nodes} node(s)."
+                )
+        else:
+            ref_model = None
+
+        if cfg.trainer.critic.model.path:
+            critic_model = new_group(
+                cfg.trainer,
+                cfg.trainer.placement.critic_num_nodes,
+                cfg.trainer.placement.critic_num_gpus_per_node,
+                CriticWorker,
+                num_gpus_per_actor=1,
+                colocate_all=False,
+                sequence_parallel_size=cfg.trainer.critic.sequence_parallel_size,
+            )
+        else:
+            critic_model = None
+
+    policy_steps_per_train_batch = (
+        cfg.trainer.train_batch_size // cfg.trainer.policy_mini_batch_size * cfg.trainer.update_epochs_per_batch
+    )
+    critic_steps_per_train_batch = 0
+    if cfg.trainer.critic.model.path:
+        critic_steps_per_train_batch = (
+            cfg.trainer.train_batch_size // cfg.trainer.critic_mini_batch_size * cfg.trainer.update_epochs_per_batch
+        )
+    policy_num_training_steps = (
+        total_training_steps * policy_steps_per_train_batch if total_training_steps is not None else None
+    )
+    critic_num_training_steps = (
+        total_training_steps * critic_steps_per_train_batch if total_training_steps is not None else None
+    )
+    refs = []
+    if not cfg.trainer.placement.colocate_all:
+        if ref_model is not None:
+            refs.extend(ref_model.async_init_model(cfg.trainer.ref.model.path))
+        refs.extend(
+            policy_model.async_init_model(
+                cfg.trainer.policy.model.path,
+                num_training_steps=policy_num_training_steps,
+            )
+        )
+        if cfg.trainer.critic.model.path:
+            refs.extend(
+                critic_model.async_init_model(
+                    cfg.trainer.critic.model.path,
+                    num_training_steps=critic_num_training_steps,
+                )
+            )
+    else:
+        if ref_model is not None:
+            deadline.ray_get(ref_model.async_init_model(cfg.trainer.ref.model.path), "init_ref_model")
+            ref_model.offload_to_cpu()
+        deadline.ray_get(
+            policy_model.async_init_model(
+                cfg.trainer.policy.model.path,
+                num_training_steps=policy_num_training_steps,
+            ),
+            "init_policy_model",
+        )
+        deadline.ray_get(
+            policy_model.async_run_ray_method("pass_through", "_set_pad_token_id", pad_token_id),
+            "set_pad_token_id",
+        )
+        policy_model.offload_to_cpu()
+        if cfg.trainer.critic.model.path:
+            deadline.ray_get(
+                critic_model.async_init_model(
+                    cfg.trainer.critic.model.path,
+                    num_training_steps=critic_num_training_steps,
+                ),
+                "init_critic_model",
+            )
+            critic_model.offload_to_cpu()
+
+    return policy_model, critic_model, ref_model, refs
 
 
 class RayPPOTrainer:
@@ -727,201 +922,32 @@ class RayPPOTrainer:
         return entries[:kept_prompts]
 
     def build_models(self, PolicyWorker, CriticWorker, RefWorker):
-        """
-        Initialize the actors for training, and handle colocation logic
-        """
-        cfg = self.cfg
-        pg = None
-
-        use_ref_model = cfg.trainer.algorithm.use_kl_loss or cfg.trainer.algorithm.use_kl_in_reward
-
-        if cfg.trainer.placement.colocate_all:
-            num_policy_gpus = cfg.trainer.placement.policy_num_gpus_per_node * cfg.trainer.placement.policy_num_nodes
-            num_critic_gpus = cfg.trainer.placement.critic_num_gpus_per_node * cfg.trainer.placement.critic_num_nodes
-            num_ref_gpus = cfg.trainer.placement.ref_num_gpus_per_node * cfg.trainer.placement.ref_num_nodes
-            ie_cfg = cfg.generator.inference_engine
-            num_rollout_gpus = (
-                ie_cfg.num_engines
-                * ie_cfg.tensor_parallel_size
-                * ie_cfg.pipeline_parallel_size
-                * ie_cfg.data_parallel_size
-            )
-            assert (
-                num_policy_gpus == num_rollout_gpus
-            ), "num_policy_gpus and num_rollout_gpus must be the same when colocating all models"
-            pg = self.colocate_pg
-
-            policy_model = PPORayActorGroup(
-                cfg.trainer,
-                cfg.trainer.placement.policy_num_nodes,
-                cfg.trainer.placement.policy_num_gpus_per_node,
+        """Initialize the training actors and connect them to inference."""
+        with ExitStack() as startup:
+            groups = start_model_groups(
+                self.cfg,
+                self.colocate_pg,
+                self.tokenizer.pad_token_id,
+                self.total_training_steps,
                 PolicyWorker,
-                pg=pg,
-                num_gpus_per_actor=0.2 if pg else 1,
-                colocate_all=True,
-                sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
-                record_memory=cfg.trainer.policy.record_memory,
+                CriticWorker,
+                RefWorker,
+                startup,
             )
-            if use_ref_model:
-                assert (
-                    num_policy_gpus == num_ref_gpus
-                ), "num_policy_gpus and num_ref_gpus must be the same when colocating policy and ref model"
-                ref_model = PPORayActorGroup(
-                    cfg.trainer,
-                    cfg.trainer.placement.ref_num_nodes,
-                    cfg.trainer.placement.ref_num_gpus_per_node,
-                    RefWorker,
-                    pg=pg,
-                    num_gpus_per_actor=0.2 if pg else 1,
-                    colocate_all=True,
-                    sequence_parallel_size=cfg.trainer.ref.sequence_parallel_size,
-                )
-            else:
-                ref_model = None
+            self._attach_model_groups(*groups)
+            startup.pop_all()
 
-            if cfg.trainer.critic.model.path:
-                assert (
-                    num_policy_gpus == num_critic_gpus
-                ), "num_policy_gpus and num_critic_gpus must be the same when colocating policy and critic model"
-                critic_model = PPORayActorGroup(
-                    cfg.trainer,
-                    cfg.trainer.placement.critic_num_nodes,
-                    cfg.trainer.placement.critic_num_gpus_per_node,
-                    CriticWorker,
-                    pg=pg,
-                    num_gpus_per_actor=0.2,
-                    colocate_all=True,
-                    sequence_parallel_size=cfg.trainer.critic.sequence_parallel_size,
-                )
-            else:
-                critic_model = None
-
-        else:
-            if cfg.trainer.placement.colocate_policy_ref and use_ref_model:
-                assert (
-                    cfg.trainer.placement.policy_num_nodes == cfg.trainer.placement.ref_num_nodes
-                    and cfg.trainer.placement.policy_num_gpus_per_node == cfg.trainer.placement.ref_num_gpus_per_node
-                ), "num_nodes and num_gpus_per_node must be the same when colocate policy and ref model."
-
-                bundles = [
-                    {
-                        "GPU": cfg.trainer.placement.policy_num_gpus_per_node,
-                        "CPU": cfg.trainer.placement.policy_num_gpus_per_node,
-                    }
-                    for _ in range(cfg.trainer.placement.policy_num_nodes)
-                ]
-                raw_pg = placement_group(bundles, strategy="PACK")
-                get_ray_pg_ready_with_timeout(raw_pg, timeout=SKYRL_RAY_PG_TIMEOUT_IN_S)
-                pg = ResolvedPlacementGroup(raw_pg)
-
-            policy_model = PPORayActorGroup(
-                cfg.trainer,
-                cfg.trainer.placement.policy_num_nodes,
-                cfg.trainer.placement.policy_num_gpus_per_node,
-                PolicyWorker,
-                pg=pg,
-                num_gpus_per_actor=0.75 if pg else 1,
-                colocate_all=False,
-                sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
-            )
-            if use_ref_model:
-                ref_model = PPORayActorGroup(
-                    cfg.trainer,
-                    cfg.trainer.placement.ref_num_nodes,
-                    cfg.trainer.placement.ref_num_gpus_per_node,
-                    RefWorker,
-                    pg=pg,
-                    num_gpus_per_actor=0.25 if pg else 1,
-                    colocate_all=False,
-                    sequence_parallel_size=cfg.trainer.ref.sequence_parallel_size,
-                )
-                if pg is not None:
-                    # The shared policy/ref placement group `pg` is set only when colocate_policy_ref is enabled
-                    logger.info(
-                        "Colocating policy and ref on the same GPUs across "
-                        f"{cfg.trainer.placement.policy_num_nodes} node(s)."
-                    )
-            else:
-                ref_model = None
-
-            if cfg.trainer.critic.model.path:
-                critic_model = PPORayActorGroup(
-                    cfg.trainer,
-                    cfg.trainer.placement.critic_num_nodes,
-                    cfg.trainer.placement.critic_num_gpus_per_node,
-                    CriticWorker,
-                    num_gpus_per_actor=1,
-                    colocate_all=False,
-                    sequence_parallel_size=cfg.trainer.critic.sequence_parallel_size,
-                )
-            else:
-                critic_model = None
-
-        policy_steps_per_train_batch = (
-            cfg.trainer.train_batch_size // cfg.trainer.policy_mini_batch_size * cfg.trainer.update_epochs_per_batch
-        )
-        critic_steps_per_train_batch = 0
-        if cfg.trainer.critic.model.path:
-            critic_steps_per_train_batch = (
-                cfg.trainer.train_batch_size // cfg.trainer.critic_mini_batch_size * cfg.trainer.update_epochs_per_batch
-            )
-        policy_num_training_steps = (
-            self.total_training_steps * policy_steps_per_train_batch if self.total_training_steps is not None else None
-        )
-        critic_num_training_steps = (
-            self.total_training_steps * critic_steps_per_train_batch if self.total_training_steps is not None else None
-        )
-        if not cfg.trainer.placement.colocate_all:
-            refs = []
-            if ref_model is not None:
-                refs.extend(ref_model.async_init_model(cfg.trainer.ref.model.path))
-            refs.extend(
-                policy_model.async_init_model(
-                    cfg.trainer.policy.model.path,
-                    num_training_steps=policy_num_training_steps,
-                )
-            )
-            if cfg.trainer.critic.model.path:
-                refs.extend(
-                    critic_model.async_init_model(
-                        cfg.trainer.critic.model.path,
-                        num_training_steps=critic_num_training_steps,
-                    )
-                )
-            deadline.ray_get(refs, "init_models")
+    def _attach_model_groups(self, policy_model, critic_model, ref_model, init_refs):
+        if not self.colocate_all:  # colocated startup waits for each model and sets the pad token itself
+            deadline.ray_get(init_refs, "init_models")
             deadline.ray_get(
                 policy_model.async_run_ray_method("pass_through", "_set_pad_token_id", self.tokenizer.pad_token_id),
                 "set_pad_token_id",
             )
-        else:
-            if ref_model is not None:
-                deadline.ray_get(ref_model.async_init_model(cfg.trainer.ref.model.path), "init_ref_model")
-                ref_model.offload_to_cpu()
-            deadline.ray_get(
-                policy_model.async_init_model(
-                    cfg.trainer.policy.model.path,
-                    num_training_steps=policy_num_training_steps,
-                ),
-                "init_policy_model",
-            )
-            deadline.ray_get(
-                policy_model.async_run_ray_method("pass_through", "_set_pad_token_id", self.tokenizer.pad_token_id),
-                "set_pad_token_id",
-            )
-            policy_model.offload_to_cpu()
-            if cfg.trainer.critic.model.path:
-                deadline.ray_get(
-                    critic_model.async_init_model(
-                        cfg.trainer.critic.model.path,
-                        num_training_steps=critic_num_training_steps,
-                    ),
-                    "init_critic_model",
-                )
-                critic_model.offload_to_cpu()
 
-        self.policy_model: PPORayActorGroup = policy_model
-        self.critic_model: Optional[PPORayActorGroup] = critic_model
-        self.ref_model: Optional[PPORayActorGroup] = ref_model
+        self.policy_model = policy_model
+        self.critic_model = critic_model
+        self.ref_model = ref_model
 
         # Create unified dispatch that manages all actor groups
         self.dispatch = WorkerDispatch(
