@@ -62,7 +62,9 @@ class OPDTopKMetricsConfig(BaseConfig):
     """Rows per step, evenly spaced over the batch, on which the overlap metrics are measured; ``0`` is off.
     Each asks the teacher for its own top ``top_k``, which vLLM returns as JSON over the whole sequence."""
     top_k: int = 16
-    """K, the number of top tokens of each distribution compared; at least 8. 16 is the paper's."""
+    """K, the number of top tokens of each distribution compared; K has to be at least 8 while 16
+    is the default (as stated in "Rethinking On-Policy Distillation of Large Language Models"
+    https://arxiv.org/abs/2604.13016, Section 4.2)."""
 
 
 @dataclass
