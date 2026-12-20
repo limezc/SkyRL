@@ -1,8 +1,9 @@
-"""GPU tests: the bit-exact GDN op under context parallel (CP) gives the bits of one GPU with whole sequences.
+"""GPU tests: the bit-exact GDN and sparse-attention ops under context parallel (CP) give the bits of one GPU
+with whole sequences.
 
 Each process is one CP rank on its own GPU and holds its zigzag chunks of every sequence, as megatron-core splits
-them. The GDN op splits its heads over the ranks (see ``kernels/bit_exact/context_parallel.py``). Qwen4-35B-A3B's
-GDN shapes, sm_100, patched vLLM. Run alone, so that ``VLLM_BATCH_INVARIANT`` is set before vLLM is imported:
+them. Both ops split their heads over the ranks (see ``kernels/bit_exact/context_parallel.py``). Qwen4-35B-A3B's
+shapes, sm_100, patched vLLM. Run alone, so that ``VLLM_BATCH_INVARIANT`` is set before vLLM is imported:
 VLLM_BATCH_INVARIANT=1 uv run --no-sync pytest tests/backends/skyrl_train/gpu/gpu_ci/test_bit_exact_context_parallel.py
 """
 
@@ -98,3 +99,92 @@ def test_gdn_under_cp_matches_one_gpu(world, tmp_path):
     if torch.cuda.device_count() < world:
         pytest.skip(f"needs {world} GPUs")
     mp.spawn(_worker, args=(world, str(tmp_path / "init")), nprocs=world)
+
+
+HEADS, KV_HEADS, HEAD_DIM = 16, 2, 256
+QSA_GEOMETRY = dict(
+    num_heads=HEADS,
+    num_kv_heads=KV_HEADS,
+    head_dim=HEAD_DIM,
+    index_heads=4,
+    index_kv_heads=1,
+    index_head_dim=128,
+    compress_ratio=4,
+    indexer_budget=2048,
+    mrope_section=(11, 11, 10),
+    eps=1e-6,
+)
+
+
+def _qsa_weights():
+    return [
+        _randn(HEADS * 2 * HEAD_DIM, C, seed=30, scale=0.02),
+        _randn(KV_HEADS * HEAD_DIM, C, seed=31, scale=0.02),
+        _randn(KV_HEADS * HEAD_DIM, C, seed=32, scale=0.02),
+        _randn(5 * 128, C, seed=33, scale=0.02),
+        _randn(HEAD_DIM, seed=34, scale=0.1),
+        _randn(HEAD_DIM, seed=35, scale=0.1),
+        _randn(128, seed=36, scale=0.1),
+        _randn(128, seed=37, scale=0.1),
+        _randn(C, HEADS * HEAD_DIM, seed=38, scale=0.02),
+    ]
+
+
+def _qsa_worker(rank, world, init_file):
+    import torch.distributed as dist
+
+    from skyrl.backends.skyrl_train.kernels.bit_exact import qwen4_ops as ops
+    from skyrl.backends.skyrl_train.kernels.bit_exact.vllm_kernels import (
+        init_vllm_batch_invariance,
+    )
+    from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp.context_parallel import (
+        CPLayout,
+    )
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=world)
+    init_vllm_batch_invariance()
+    unit = 8 * world
+    # One sequence longer than the indexer budget (sparse), one short, one mid (dense).
+    lengths = [unit * -(-2500 // unit), unit, unit * 9]
+    cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], device="cuda")
+    positions = torch.cat([torch.arange(n, device="cuda") for n in lengths])
+    layout = CPLayout.build(cu, dist.group.WORLD)
+    cos_sin = ops.rope_cos_sin_cache(65536, HEAD_DIM // 4, 1e7, torch.device("cuda"))
+    x_all = _randn(int(cu[-1]), C, seed=0)
+    grad_all = _randn(int(cu[-1]), C, seed=1)
+
+    w_one = [w.requires_grad_() for w in _qsa_weights()]
+    x_one = x_all.clone().requires_grad_()
+    out_one = ops.qsa_op(x_one, *w_one, positions, cu, cos_sin, **QSA_GEOMETRY)
+    out_one.backward(grad_all)
+
+    w_cp = [w.requires_grad_() for w in _qsa_weights()]
+    x_cp = x_all[layout.positions].clone().requires_grad_()
+    out_cp = ops.qsa_op(x_cp, *w_cp, positions, cu, cos_sin, cp_layout=layout, **QSA_GEOMETRY)
+    out_cp.backward(grad_all[layout.positions])
+
+    want = out_one[layout.positions]
+    assert torch.equal(out_cp, want), (rank, int((out_cp != want).sum()))
+
+    def close(a, b, name):
+        cos = torch.nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0)
+        assert cos > 0.9999, (rank, name, float(cos))
+
+    close(x_cp.grad, x_one.grad[layout.positions], "x")
+    for i, (a, b) in enumerate(zip(w_cp, w_one)):
+        if b.grad is None or not b.grad.any():  # the indexer weights only choose blocks
+            continue
+        g = a.grad.float()
+        dist.all_reduce(g)  # data parallel over CP sums the ranks
+        close(g, b.grad, f"weight {i}")
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_sparse_attention_under_cp_matches_one_gpu(world, tmp_path):
+    import torch.multiprocessing as mp
+
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"needs {world} GPUs")
+    mp.spawn(_qsa_worker, args=(world, str(tmp_path / "init")), nprocs=world)
