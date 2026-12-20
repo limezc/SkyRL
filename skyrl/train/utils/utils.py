@@ -1267,6 +1267,21 @@ def get_physical_gpu_id():
     return str(props.uuid)
 
 
+def vllm_plugins_without_invariant_kernel() -> Optional[str]:
+    """The names of the installed vLLM general plugins except Invariant-kernel's, comma-separated (the format of
+    ``VLLM_PLUGINS``). None if Invariant-kernel registers no plugin.
+
+    Invariant-kernel (the Qwen4 bit-exact native backward, ``kernels/bit_exact/native_backward.py``) registers vLLM
+    plugins that stop an engine on a vLLM release other than the one it pins. SkyRL uses only its training kernels.
+    """
+    from importlib.metadata import entry_points
+
+    plugins = entry_points(group="vllm.general_plugins")
+    if not any(p.value.startswith("invariant_kernel") for p in plugins):
+        return None
+    return ",".join(sorted(p.name for p in plugins if not p.value.startswith("invariant_kernel")))
+
+
 def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
     """
     Prepare environment variables for Ray runtime environment.
@@ -1339,6 +1354,11 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
 
     if cfg.generator.inference_engine.backend == "vllm":
         env_vars["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "true"
+
+        plugins = vllm_plugins_without_invariant_kernel()
+        if plugins is not None and not os.environ.get("VLLM_PLUGINS"):
+            logger.info(f"Invariant-kernel is installed: loading only these vLLM plugins in the engines: {plugins}")
+            env_vars["VLLM_PLUGINS"] = plugins
 
         # NOTE (sumanthrh): In vllm >= 0.9.0, we need to explicitly allow for serialization via pickle
         # for collective RPCs. During weight transfer, we use IPC handles, which contains a `function`

@@ -150,6 +150,13 @@ def _ep_worker(rank, world, init_file):
     out_ref, g_ref = _run(ops.moe_op, x, shard, grad, top_k=TOP_K, ep_group=group)
     out_nat, g_nat = _run(ops.moe_op, x, shard, grad, top_k=TOP_K, ep_group=group, native_backward=True)
     assert torch.equal(out_nat, out_ref), rank
+    # Each rank's router gradient covers other (token, expert) pairs in the two references: the PyTorch one
+    # runs this rank's experts on all tokens, Invariant-kernel's all experts on this rank's tokens. Data parallel
+    # sums the router gradient over the ranks; compare the sums.
+    g_ref, g_nat = list(g_ref), list(g_nat)
+    for grads in (g_ref, g_nat):
+        grads[1] = grads[1].float()
+        dist.all_reduce(grads[1])
     names = ["x", "w_router", "w_gate_up", "w_down", "w_shared_gate", "w_shared_up", "w_shared_down", "w_seg"]
     _assert_close_grads(g_nat, g_ref, names)
     dist.destroy_process_group()
