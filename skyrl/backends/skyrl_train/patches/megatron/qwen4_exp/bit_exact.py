@@ -478,26 +478,24 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
             **(dict(cp_layout=layout) if layout is not None else {}),
         )
     else:
-        attn_out = whole_sequences(
-            lambda rows: ops.qsa_op(
-                rows,
-                *attention_weights(layer.self_attention, config, merge),
-                positions,
-                cu,
-                rope_table(config, mixed.device),
-                num_heads=config.num_attention_heads,
-                num_kv_heads=config.num_query_groups,
-                head_dim=config.kv_channels,
-                index_heads=config.qwen4_indexer_n_heads,
-                index_kv_heads=config.qwen4_indexer_kv_heads,
-                index_head_dim=config.qwen4_indexer_head_dim,
-                compress_ratio=config.qwen4_indexer_compress_ratio,
-                indexer_budget=config.qwen4_indexer_budget,
-                mrope_section=tuple(config.qwen4_mrope_section),
-                eps=eps,
-                **adapters(lambda: attention_lora(layer.self_attention, config)),
-            ),
+        attn_out = ops.qsa_op(
             mixed,
+            *attention_weights(layer.self_attention, config, merge),
+            positions,
+            cu,
+            rope_table(config, mixed.device),
+            num_heads=config.num_attention_heads,
+            num_kv_heads=config.num_query_groups,
+            head_dim=config.kv_channels,
+            index_heads=config.qwen4_indexer_n_heads,
+            index_kv_heads=config.qwen4_indexer_kv_heads,
+            index_head_dim=config.qwen4_indexer_head_dim,
+            compress_ratio=config.qwen4_indexer_compress_ratio,
+            indexer_budget=config.qwen4_indexer_budget,
+            mrope_section=tuple(config.qwen4_mrope_section),
+            eps=eps,
+            **adapters(lambda: attention_lora(layer.self_attention, config)),
+            **(dict(cp_layout=layout) if layout is not None else {}),
         )
 
     residual, mlp_in, injection = ops.hc_combine_and_mix_op(

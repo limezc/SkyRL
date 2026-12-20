@@ -31,7 +31,6 @@ from skyrl.backends.skyrl_train.kernels.bit_exact.vjp import (
     kernel_forward_reference_backward,
 )
 
-
 _HOST_BOUNDS = "_skyrl_host_bounds"
 _PAGED_LAYOUTS = "_skyrl_qsa_paged_layouts"
 
@@ -850,21 +849,56 @@ def qsa_reference(
     indexer_budget: int,
     eps: float,
     lora: Optional[Mapping[str, LoRAFactors]] = None,
+    cp_layout=None,
 ) -> Tensor:
     """HF ``Qwen4ExpTextAttention`` given the indexer's block selection. ``w_q`` holds ``[query; gate]`` per head.
 
     ``lora`` keys: ``qkv`` (slices q, k, v) and ``o``.
+
+    ``cp_layout``: context parallel. ``x`` holds this rank's rows; ``positions``, ``cu_seqlens`` and
+    ``selected_blocks`` cover all rows. Each rank attends over all rows for its group of query heads (see
+    ``qsa_cp_heads``) and returns its own rows.
     """
     lora = lora or {}
     t = x.shape[0]
     q_gate = lora_linear_reference(x, w_q, lora.get("qkv"), 0).view(t, num_heads, 2, head_dim)
+    k = lora_linear_reference(x, w_k, lora.get("qkv"), 1)
+    v = lora_linear_reference(x, w_v, lora.get("qkv"), 2)
+    heads, kv_heads = num_heads, num_kv_heads
+    if cp_layout is not None:
+        heads, kv_head = qsa_cp_heads(num_heads, num_kv_heads, cp_layout)
+        q_gate = cp_ops.heads_to_sequence(q_gate, cp_layout)
+        kv_cols = slice(kv_head * head_dim, (kv_head + 1) * head_dim)
+        k = cp_ops.gather_sequence(k, cp_layout)[:, kv_cols]
+        v = cp_ops.gather_sequence(v, cp_layout)[:, kv_cols]
+        kv_heads = 1
+    rows = q_gate.shape[0]
     q = partial_rope_reference(rmsnorm_reference(q_gate[:, :, 0], w_q_norm, eps), cos_sin_cache, positions)
-    k = lora_linear_reference(x, w_k, lora.get("qkv"), 1).view(t, num_kv_heads, head_dim)
-    k = partial_rope_reference(rmsnorm_reference(k, w_k_norm, eps), cos_sin_cache, positions)
-    v = lora_linear_reference(x, w_v, lora.get("qkv"), 2).view(t, num_kv_heads, head_dim)
+    k = partial_rope_reference(
+        rmsnorm_reference(k.reshape(rows, kv_heads, head_dim), w_k_norm, eps), cos_sin_cache, positions
+    )
+    v = v.reshape(rows, kv_heads, head_dim)
     out = sparse_attention_reference(q, k, v, selected_blocks, cu_seqlens, compress_ratio, indexer_budget)
     gated = (out.float() * torch.sigmoid(q_gate[:, :, 1].float())).to(x.dtype)
+    if cp_layout is not None:
+        gated = cp_ops.sequence_to_heads(gated, cp_layout)
     return lora_linear_reference(gated.reshape(t, num_heads * head_dim), w_o, lora.get("o"))
+
+
+def qsa_cp_heads(num_heads: int, num_kv_heads: int, layout) -> Tuple[int, int]:
+    """``(query heads per rank, key-value head)`` of this rank under context parallel.
+
+    Each rank takes ``num_heads / cp`` consecutive query heads. They must share one key-value head, so the heads
+    per rank must divide the grouped-query group ``num_heads / num_kv_heads``.
+    """
+    group = num_heads // num_kv_heads
+    if num_heads % layout.size or group % (num_heads // layout.size):
+        raise ValueError(
+            f"Context parallel {layout.size} does not split {num_heads} query heads in groups of {group} per"
+            " key-value head"
+        )
+    heads = num_heads // layout.size
+    return heads, (layout.rank * heads) // group
 
 
 def qsa_paged_layout(cu_seqlens: Tensor, compress_ratio: int, device: torch.device) -> dict:
@@ -970,6 +1004,7 @@ def qsa_op(
     lora: Optional[Mapping[str, LoRAFactors]] = None,
     lora_kernel: Optional[LoRAKernel] = None,
     max_lora_rank: int = 0,
+    cp_layout=None,
 ) -> Tensor:
     """Sparse attention (HF ``Qwen4ExpTextAttention``) on vLLM's NVFP4-KV, FP8-indexer prefill kernels.
 
@@ -979,6 +1014,12 @@ def qsa_op(
     The kernel writes this micro-batch's keys and values to temporary paged caches in vLLM's cache formats and
     attends over them, as the engine does. The backward attends over the unquantized keys and values of the
     blocks the kernel selected: the selection and both quantizations are straight-through.
+
+    ``cp_layout``: context parallel. ``x`` holds this rank's rows; ``positions`` and ``cu_seqlens`` cover all
+    rows. The projections run on this rank's rows. The indexer runs on all rows on every rank. The attention runs
+    on all rows for this rank's query heads and their key-value head (``qsa_cp_heads``). The kernel launches the
+    attention with one key-value head and a full group of query heads, the unused ones zero, as the engine
+    launches each group.
     """
     import triton
     from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import (
@@ -1010,11 +1051,25 @@ def qsa_op(
         else:
             proj = _vllm_linear(inp, torch.cat([wq, wk, wv, wiqk], dim=0))
             main_qkv, index_proj = proj[:, :qkv_width].contiguous(), proj[:, qkv_width:]
+        heads, kv_heads, local_rows = num_heads, num_kv_heads, t
+        if cp_layout is not None:
+            cp_heads, kv_head = qsa_cp_heads(num_heads, num_kv_heads, cp_layout)
+            group = num_heads // num_kv_heads
+            q_width = 2 * num_heads * head_dim
+            q_gate = cp_ops.heads_to_sequence(main_qkv[:, :q_width].reshape(t, num_heads, 2 * head_dim), cp_layout)
+            q_gate = F.pad(q_gate, (0, 0, 0, group - cp_heads))
+            kv = cp_ops.gather_sequence(main_qkv[:, q_width:].contiguous(), cp_layout)
+            k_cols = slice(kv_head * head_dim, (kv_head + 1) * head_dim)
+            v_cols = slice((num_kv_heads + kv_head) * head_dim, (num_kv_heads + kv_head + 1) * head_dim)
+            t = q_gate.shape[0]
+            main_qkv = torch.cat([q_gate.reshape(t, -1), kv[:, k_cols], kv[:, v_cols]], dim=-1).contiguous()
+            index_proj = cp_ops.gather_sequence(index_proj.contiguous(), cp_layout)
+            heads, kv_heads = group, 1
         index_q, raw_keys = index_proj.split([index_heads * index_head_dim, index_kv_heads * index_head_dim], dim=-1)
         layout = qsa_paged_layout(cu_seqlens, compress_ratio, dev)
         cache_head = nvfp4_kv_cache_full_dim(head_dim)
         kv_cache = torch.zeros(
-            (layout["num_main_blocks"], num_kv_heads, _KV_PAGE_SIZE, 2 * cache_head), dtype=torch.uint8, device=dev
+            (layout["num_main_blocks"], kv_heads, _KV_PAGE_SIZE, 2 * cache_head), dtype=torch.uint8, device=dev
         )
         raw_key_cache = torch.zeros(
             (len(layout["bounds"]), compress_ratio, 1, index_head_dim), dtype=torch.bfloat16, device=dev
@@ -1095,8 +1150,8 @@ def qsa_op(
             workspace = _PRIMTS_WORKSPACE[dev] = torch.zeros(256 * 1024 * 1024, dtype=torch.uint8, device=dev)
         metadata = build_qsa_nvfp4_primts_metadata(
             layout["bounds"],
-            num_heads,
-            num_kv_heads,
+            heads,
+            kv_heads,
             head_dim,
             _KV_PAGE_SIZE,
             layout["main_block_table"].shape[1] * _KV_PAGE_SIZE,
@@ -1111,7 +1166,7 @@ def qsa_op(
             workspace_buffer=workspace,
         )
         k_cache, v_cache = kv_cache_t.split(cache_head, dim=-1)
-        out = torch.empty((t, num_heads, head_dim), dtype=torch.bfloat16, device=dev)
+        out = torch.empty((t, heads, head_dim), dtype=torch.bfloat16, device=dev)
         qsa_nvfp4_primts_attention(
             main_q,
             k_cache,
@@ -1127,7 +1182,9 @@ def qsa_op(
             gate,
             force_single_query=False,
         )
-        return plan.linear(out.reshape(t, num_heads * head_dim), wo, adapters.get("o"))
+        if cp_layout is not None:
+            out = cp_ops.sequence_to_heads(out[:, :cp_heads].contiguous(), cp_layout)
+        return plan.linear(out.reshape(local_rows, num_heads * head_dim), wo, adapters.get("o"))
 
     def reference(inp, wq, wk, wv, wiqk, wqn, wkn, wiqn, wikn, wo, *factors):
         return qsa_reference(
@@ -1149,6 +1206,7 @@ def qsa_op(
             indexer_budget=indexer_budget,
             eps=eps,
             lora=plan.unpack(factors),
+            cp_layout=cp_layout,
         )
 
     return kernel_forward_reference_backward(
