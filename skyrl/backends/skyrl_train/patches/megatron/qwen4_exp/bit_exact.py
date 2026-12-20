@@ -24,13 +24,15 @@ LoRA has two modes, chosen by ``qwen4_bit_exact_merge_lora`` (copied from ``lora
 """
 
 import weakref
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 from torch import Tensor
 
 from skyrl.backends.skyrl_train.kernels.bit_exact import context_parallel as cp_ops
+from skyrl.backends.skyrl_train.kernels.bit_exact import expert_parallel
 from skyrl.backends.skyrl_train.kernels.bit_exact import qwen4_ops as ops
+from skyrl.backends.skyrl_train.kernels.bit_exact.qwen4_ops import attach_host_bounds
 
 # ------------------------------------------------------------------------------------------------
 # Carry between layers
@@ -327,19 +329,43 @@ def per_request_lora(config, device) -> Optional[dict]:
 _ROPE_CACHE: dict = {}
 
 
+_PACKED_CONTEXT = "_skyrl_bit_exact_context"
+
+
 def packed_context(packed_seq_params, num_tokens: int, device) -> Tuple[Tensor, Tensor]:
-    """``(cu_seqlens, positions)`` of a packed micro-batch; positions restart at 0 in every sequence."""
+    """``(cu_seqlens, positions)`` of a packed micro-batch; positions restart at 0 in every sequence.
+
+    The first layer of a micro-batch builds them and stores them on ``packed_seq_params``. ``cu_seqlens`` carries
+    its bounds as a Python list (``attach_host_bounds``). So the other layers, and the ops, do not sync with
+    the device to read them.
+    """
     if packed_seq_params is None:
         raise NotImplementedError("qwen4_bit_exact needs packed sequences (trainer.remove_microbatch_padding=true).")
+    cached = getattr(packed_seq_params, _PACKED_CONTEXT, None)
+    if cached is not None and cached[0] == (num_tokens, torch.device(device)):
+        return cached[1], cached[2]
     cu = packed_seq_params.cu_seqlens_q_padded
     if cu is None:
         cu = packed_seq_params.cu_seqlens_q
-    cu = cu.to(device=device, dtype=torch.int64)
-    if int(cu[-1]) != num_tokens:
-        raise ValueError(f"cu_seqlens covers {int(cu[-1])} tokens, the hidden state has {num_tokens}")
+    bounds = [int(b) for b in cu.tolist()]
+    if bounds[-1] != num_tokens:
+        raise ValueError(f"cu_seqlens covers {bounds[-1]} tokens, the hidden state has {num_tokens}")
+    cu = attach_host_bounds(cu.to(device=device, dtype=torch.int64), bounds)
     lengths = cu[1:] - cu[:-1]
-    starts = torch.repeat_interleave(cu[:-1], lengths)
-    return cu, torch.arange(num_tokens, device=device) - starts
+    starts = torch.repeat_interleave(cu[:-1], lengths, output_size=num_tokens)
+    positions = torch.arange(num_tokens, device=device) - starts
+    setattr(packed_seq_params, _PACKED_CONTEXT, ((num_tokens, torch.device(device)), cu, positions))
+    return cu, positions
+
+
+def expert_parallel_counts(packed_seq_params, group, num_rows: int, device) -> List[int]:
+    """The row count of every rank of ``group``, gathered once per micro-batch and stored on ``packed_seq_params``."""
+    key = f"_skyrl_bit_exact_ep_counts_{id(group)}_{num_rows}"
+    counts = getattr(packed_seq_params, key, None)
+    if counts is None:
+        counts = expert_parallel.token_counts(num_rows, group, device)
+        setattr(packed_seq_params, key, counts)
+    return counts
 
 
 def rope_table(config, device) -> Tensor:
@@ -484,7 +510,16 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
         mlp_in,
         *moe_weights(layer.mlp, config, merge, stack_experts=frozen is None),
         **(dict(frozen_experts=frozen) if frozen is not None else {}),
-        **(dict(ep_group=expert_parallel_group()) if config.expert_model_parallel_size > 1 else {}),
+        **(
+            dict(
+                ep_group=expert_parallel_group(),
+                ep_counts=expert_parallel_counts(
+                    packed_seq_params, expert_parallel_group(), mlp_in.shape[0], mlp_in.device
+                ),
+            )
+            if config.expert_model_parallel_size > 1
+            else {}
+        ),
         **(dict(engine_ep_size=engine_ep) if engine_ep > 1 else {}),
         **(dict(merge_shared=True) if merge_shared else {}),
         top_k=config.moe_router_topk,

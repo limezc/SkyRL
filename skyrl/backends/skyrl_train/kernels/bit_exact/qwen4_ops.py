@@ -32,6 +32,22 @@ from skyrl.backends.skyrl_train.kernels.bit_exact.vjp import (
 )
 
 
+_HOST_BOUNDS = "_skyrl_host_bounds"
+_PAGED_LAYOUTS = "_skyrl_qsa_paged_layouts"
+
+
+def attach_host_bounds(cu_seqlens: Tensor, bounds: List[int]) -> Tensor:
+    """Stores the sequence bounds as a Python list on ``cu_seqlens``, so ops read them without a device sync."""
+    setattr(cu_seqlens, _HOST_BOUNDS, list(bounds))
+    return cu_seqlens
+
+
+def host_bounds(cu_seqlens: Tensor) -> List[int]:
+    """``cu_seqlens`` as a Python list: the stored copy if ``attach_host_bounds`` set one, else a device sync."""
+    bounds = getattr(cu_seqlens, _HOST_BOUNDS, None)
+    return bounds if bounds is not None else cu_seqlens.tolist()
+
+
 class LoRAFactors(NamedTuple):
     """One adapter on a (possibly packed) vLLM linear: a factor pair per output slice, in vLLM's slice order."""
 
@@ -234,7 +250,7 @@ def gdn_reference(
     if packed_delta_rule is not None:
         core = packed_delta_rule(q, k, v, g, beta, cu_seqlens).float()
     else:
-        bounds = cu_seqlens.tolist()
+        bounds = host_bounds(cu_seqlens)
         core = torch.cat(
             [delta_rule(q[s:e], k[s:e], v[s:e], g[s:e], beta[s:e]) for s, e in zip(bounds[:-1], bounds[1:])], dim=0
         ).float()
@@ -765,7 +781,7 @@ def sparse_attention_reference(
     t, heads, d = q.shape
     kv_heads = k.shape[1]
     scale = d**-0.5
-    bounds = cu_seqlens.tolist()
+    bounds = host_bounds(cu_seqlens)
 
     outs = []
     for start, end in zip(bounds[:-1], bounds[1:]):
@@ -856,9 +872,22 @@ def qsa_paged_layout(cu_seqlens: Tensor, compress_ratio: int, device: torch.devi
 
     Each sequence gets contiguous pages of the main KV cache and of the compressed-key cache (block 0 of
     each is vLLM's null block), and one row of the raw-key state cache that holds its open block.
+
+    The result is stored on ``cu_seqlens``: the sparse-attention layers of one micro-batch build it once. The
+    kernels only read it.
     """
+    cache = getattr(cu_seqlens, _PAGED_LAYOUTS, None)
+    if cache is None:
+        cache = {}
+        setattr(cu_seqlens, _PAGED_LAYOUTS, cache)
+    key = (compress_ratio, torch.device(device))
+    if key not in cache:
+        cache[key] = _build_qsa_paged_layout(host_bounds(cu_seqlens), compress_ratio, device)
+    return cache[key]
+
+
+def _build_qsa_paged_layout(bounds: List[int], compress_ratio: int, device: torch.device) -> dict:
     page = _KV_PAGE_SIZE
-    bounds = cu_seqlens.tolist()
     num_seqs, total = len(bounds) - 1, bounds[-1]
     lengths = [e - s for s, e in zip(bounds[:-1], bounds[1:])]
     main_pages = [(n + page - 1) // page for n in lengths]
@@ -1350,6 +1379,7 @@ def moe_op(
     max_lora_rank: int = 0,
     frozen_experts: Optional[FrozenExperts] = None,
     ep_group=None,
+    ep_counts: Optional[List[int]] = None,
     engine_ep_size: int = 1,
     merge_shared: bool = False,
 ):
@@ -1363,7 +1393,8 @@ def moe_op(
 
     ``ep_group``: with more than one rank, the expert weights hold this rank's experts only, rank ``r`` holding
     experts ``[r * E_local, (r + 1) * E_local)``. See ``expert_parallel.py`` for how the ranks share the work.
-    All ranks of the group must call this op together.
+    All ranks of the group must call this op together. ``ep_counts``: the token count of every rank of the
+    group, in rank order. Pass it to skip the all-gather and the device sync that compute it.
 
     ``engine_ep_size``: the expert parallel size of the rollout engine, which changes its bits. An engine at EP
     ``n`` gives each of its ranks the experts of one group of ``E / n``. Each rank sums its own pairs of a token
@@ -1397,7 +1428,8 @@ def moe_op(
     ep_size = expert_parallel.group_size(ep_group)
     ep_rank = dist.get_rank(ep_group) if ep_size > 1 else 0
     local_experts, num_experts = num_experts, num_experts * ep_size
-    ep_counts = expert_parallel.token_counts(x.shape[0], ep_group, x.device) if ep_size > 1 else None
+    if ep_size > 1 and ep_counts is None:
+        ep_counts = expert_parallel.token_counts(x.shape[0], ep_group, x.device)
     activation = activation_to_flashinfer_int(MoEActivation.SILU)
     plan = _LoRAPlan(lora, lora_kernel, max_lora_rank)
     # The experts the kernel routed each token to. The reference routes to the same ones: its own top-k can
