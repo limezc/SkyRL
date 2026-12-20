@@ -54,7 +54,7 @@ class Qwen4ExpModelProvider(GPTModelProvider):
     qwen4_mrope_section: List[int] = field(default_factory=lambda: [11, 11, 10])
     # Run every layer on the rollout engine's kernels (``bit_exact.py``): trainer logprobs equal vLLM's bit
     # for bit. Needs VLLM_BATCH_INVARIANT=1, the patched vLLM of ``patches/vllm/qwen4_bit_exact/`` and an
-    # SM100 GPU, at TP = CP = PP = EP = 1.
+    # SM100 GPU, at TP = CP = PP = ETP = 1 (any EP).
     qwen4_bit_exact: bool = False
     # LoRA in the bit-exact forward: True runs merged weights (merged weight sync), False runs vLLM's per-request
     # LoRA path (adapter-only sync). The config check copies ``lora_config.merge_lora`` and the engines'

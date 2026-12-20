@@ -13,13 +13,15 @@ Adapted from the ``megatron/qwen4-35b-a3b`` branch of https://github.com/vllm-pr
 
 import functools
 import math
-from typing import Callable, Mapping, NamedTuple, Optional, Tuple
+from typing import Callable, List, Mapping, NamedTuple, Optional, Tuple
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from skyrl.backends.skyrl_train.kernels.bit_exact import expert_parallel
 from skyrl.backends.skyrl_train.kernels.bit_exact.linear import (
     LoRAKernel,
     stack_lora_factors,
@@ -1073,6 +1075,8 @@ def moe_reference(
     top_k: int,
     lora: Optional[Mapping[str, LoRAFactors]] = None,
     experts: Optional[Tensor] = None,
+    ep_group=None,
+    ep_counts: Optional[List[int]] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """HF ``Qwen4ExpTextSparseMoeBlock``, unmerged: ``(routed, shared, shared_gate)``.
 
@@ -1083,6 +1087,9 @@ def moe_reference(
 
     ``experts``: ``[T, top_k]`` expert ids to route to instead of this function's own top-k (the selection is
     straight-through). A row with a negative id uses its own top-k.
+
+    ``ep_group``: with more than one rank, ``w_gate_up`` and ``w_down`` hold this rank's experts only, and
+    ``ep_counts`` holds the token count of every rank. ``experts`` then covers the tokens of all ranks.
     """
     lora = lora or {}
     t, hidden = x.shape
@@ -1092,6 +1099,9 @@ def moe_reference(
     )
     shared = lora_linear_reference(shared_act, w_shared_down, lora.get("shared_down"))
     shared_gate = F.linear(x.float(), w_shared_expert_gate.float()).to(x.dtype)
+    if expert_parallel.group_size(ep_group) > 1:
+        routed = _routed_reference_ep(x, w_router, w_gate_up, w_down, top_k, experts, ep_group, ep_counts)
+        return routed, shared, shared_gate
 
     logits = F.linear(x, w_router).float()
     values, own_experts = torch.topk(logits, k=top_k, dim=-1)
@@ -1112,6 +1122,46 @@ def moe_reference(
     pairs = routed_out.index_select(0, torch.argsort(order)).float().view(t, top_k, hidden)
     routed = (pairs * weights[:, :, None]).sum(dim=1)
     return routed.to(x.dtype), shared, shared_gate
+
+
+def _routed_reference_ep(
+    x: Tensor,
+    w_router: Tensor,
+    w_gate_up: Tensor,
+    w_down: Tensor,
+    top_k: int,
+    experts: Optional[Tensor],
+    group,
+    counts: List[int],
+) -> Tensor:
+    """The routed output of this rank's tokens when every rank holds ``E / ep`` experts.
+
+    Every rank gathers all tokens, runs its own experts on the pairs that they serve, and adds the weighted rows
+    per token. ``ReduceScatterV`` sums the partial outputs of all ranks on each token's home rank.
+    """
+    x_all = expert_parallel.AllGatherV.apply(x, counts, group)
+    t, hidden = x_all.shape
+    logits = F.linear(x_all, w_router).float()
+    _, own_experts = torch.topk(logits, k=top_k, dim=-1)
+    if experts is None:
+        experts = own_experts
+    else:
+        experts = experts.long()
+        experts = torch.where((experts >= 0).all(dim=-1, keepdim=True), experts, own_experts)
+    weights = torch.softmax(logits.gather(-1, experts), dim=-1)
+
+    local_experts = w_down.shape[0]
+    offset = dist.get_rank(group) * local_experts
+    flat = experts.flatten()
+    local = ((flat >= offset) & (flat < offset + local_experts)).nonzero().squeeze(1)
+    # The local pairs grouped by expert. Each pair index occurs once, so no backward adds at one index twice.
+    order = local.index_select(0, torch.argsort(flat.index_select(0, local), stable=True))
+    counts_e = torch.bincount(flat.index_select(0, order) - offset, minlength=local_experts)
+    rows = x_all[:, None, :].expand(t, top_k, hidden).reshape(t * top_k, hidden).index_select(0, order)
+    out = _expert_mlp(rows, counts_e, w_gate_up, w_down, grouped=x.is_cuda and hasattr(torch, "_grouped_mm"))
+    weighted = out.float() * weights.flatten().index_select(0, order)[:, None]
+    partial = x_all.new_zeros((t, hidden), dtype=torch.float32).index_add(0, order // top_k, weighted)
+    return expert_parallel.ReduceScatterV.apply(partial, counts, group).to(x.dtype)
 
 
 class FrozenExperts(NamedTuple):
@@ -1174,6 +1224,7 @@ def moe_op(
     lora_kernel: Optional[LoRAKernel] = None,
     max_lora_rank: int = 0,
     frozen_experts: Optional[FrozenExperts] = None,
+    ep_group=None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """MoE block on vLLM's BF16 TRT-LLM expert kernel with the fixed-order finalize.
 
@@ -1182,6 +1233,10 @@ def moe_op(
 
     ``frozen_experts`` replaces ``w_gate_up`` and ``w_down`` (pass None for both) when the expert weights get no
     gradient: the kernel takes the converted weights as given, and the reference asks for the plain ones.
+
+    ``ep_group``: with more than one rank, the expert weights hold this rank's experts only, rank ``r`` holding
+    experts ``[r * E_local, (r + 1) * E_local)``. See ``expert_parallel.py`` for how the ranks share the work.
+    All ranks of the group must call this op together.
 
     Returns ``(routed, shared, shared_gate)``. vLLM merges them inside the next gated-residual write; pass the
     triple to ``hc_combine_and_mix_op`` or ``hc_combine_op``.
@@ -1204,6 +1259,10 @@ def moe_op(
         down_block = frozen_experts.block_layout[1]
         num_experts, intermediate_size = down_block.shape[0], down_block.shape[1] * down_block.shape[3]
         expert_inputs = ()
+    ep_size = expert_parallel.group_size(ep_group)
+    ep_rank = dist.get_rank(ep_group) if ep_size > 1 else 0
+    local_experts, num_experts = num_experts, num_experts * ep_size
+    ep_counts = expert_parallel.token_counts(x.shape[0], ep_group, x.device) if ep_size > 1 else None
     activation = activation_to_flashinfer_int(MoEActivation.SILU)
     plan = _LoRAPlan(lora, lora_kernel, max_lora_rank)
     # The experts the kernel routed each token to. The reference routes to the same ones: its own top-k can
@@ -1213,22 +1272,23 @@ def moe_op(
     def kernel(inp, wr, *rest):
         wsg, wsu, wsd, wseg, *factors = rest[len(expert_inputs) :]
         adapters = plan.unpack(factors)
-        selected = torch.full((inp.shape[0], top_k), -1, dtype=torch.int16, device=inp.device)
-        selected_experts[:] = [selected]
         gate_up = plan.linear(inp, torch.cat([wsg, wsu], dim=0), adapters.get("shared_gate_up"))
         shared_act = gate_up.new_empty(gate_up.shape[:-1] + (gate_up.shape[-1] // 2,))
         torch.ops._C.silu_and_mul(shared_act, gate_up)
         shared = plan.linear(shared_act, wsd, adapters.get("shared_down"))
         shared_gate = _vllm_linear(inp, wseg)
+        tokens = expert_parallel.all_gather_v(inp, ep_counts, ep_group) if ep_size > 1 else inp
+        selected = torch.full((tokens.shape[0], top_k), -1, dtype=torch.int16, device=inp.device)
+        selected_experts[:] = [selected]
 
         # The engine converts the expert weights to FlashInfer's block layout in place at load. The trainer's
         # weights can change, so it builds a converted copy on every call, unless the caller holds one.
         w13_block, w2_block = frozen_experts.block_layout if frozen_experts else moe_block_layout(*rest[:2])
         unfinalized = convert_flashinfer_moe_output(
             flashinfer.fused_moe.trtllm_bf16_moe(
-                routing_logits=_vllm_linear(inp, wr),
+                routing_logits=_vllm_linear(tokens, wr),
                 routing_bias=None,
-                hidden_states=inp,
+                hidden_states=tokens,
                 gemm1_weights=w13_block,
                 gemm2_weights=w2_block,
                 num_experts=num_experts,
@@ -1236,8 +1296,8 @@ def moe_op(
                 n_group=None,
                 topk_group=None,
                 intermediate_size=intermediate_size,
-                local_expert_offset=0,
-                local_num_experts=num_experts,
+                local_expert_offset=ep_rank * local_experts,
+                local_num_experts=local_experts,
                 routed_scaling_factor=None,
                 routing_method_type=RoutingMethodType.Renormalize,
                 activation_type=activation,
@@ -1246,12 +1306,24 @@ def moe_op(
                 do_finalize=False,
             ),
             do_finalize=False,
-            num_tokens=inp.shape[0],
+            num_tokens=tokens.shape[0],
             top_k=top_k,
         )
-        routed = bi_trtllm_moe_finalize(
-            unfinalized.gemm2_permuted, unfinalized.expert_weights, unfinalized.expanded_idx_to_permuted_idx
+        if ep_size == 1:
+            routed = bi_trtllm_moe_finalize(
+                unfinalized.gemm2_permuted, unfinalized.expert_weights, unfinalized.expanded_idx_to_permuted_idx
+            )
+            return routed, shared, shared_gate
+        # This rank's rows of the pairs that its experts serve, in (token, k) order, go to the tokens' home ranks.
+        # The home rank sums the rows of its tokens in the engine's order.
+        mine = (selected.long() // local_experts == ep_rank).flatten()
+        permuted = unfinalized.expanded_idx_to_permuted_idx.flatten()[mine].long()
+        home_rows = expert_parallel.send_rows_home(
+            unfinalized.gemm2_permuted.index_select(0, permuted), selected, ep_counts, local_experts, ep_group
         )
+        start, count = sum(ep_counts[:ep_rank]), ep_counts[ep_rank]
+        slots = torch.arange(count * top_k, dtype=torch.int32, device=inp.device).view(count, top_k)
+        routed = bi_trtllm_moe_finalize(home_rows, unfinalized.expert_weights[start : start + count], slots)
         return routed, shared, shared_gate
 
     def reference(inp, wr, *rest):
@@ -1269,6 +1341,8 @@ def moe_op(
             top_k=top_k,
             lora=plan.unpack(factors),
             experts=selected_experts[0] if selected_experts else None,
+            ep_group=ep_group,
+            ep_counts=ep_counts,
         )
 
     return kernel_forward_reference_backward(

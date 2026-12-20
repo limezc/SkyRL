@@ -100,6 +100,7 @@ def _megatron_config(c):
         attention_output_gate=True,
         num_moe_experts=c.num_experts,
         moe_router_topk=c.num_experts_per_tok,
+        expert_model_parallel_size=1,
     )
 
 
@@ -177,7 +178,7 @@ def _megatron_moe(ref):
     shared = ref.shared_expert
     return types.SimpleNamespace(
         router=types.SimpleNamespace(weight=ref.gate.weight),
-        experts=types.SimpleNamespace(linear_fc1=fc1, linear_fc2=fc2),
+        experts=types.SimpleNamespace(linear_fc1=fc1, linear_fc2=fc2, num_local_experts=E),
         shared_experts=types.SimpleNamespace(
             linear_fc1=types.SimpleNamespace(weight=torch.cat([shared.gate_proj.weight, shared.up_proj.weight])),
             linear_fc2=types.SimpleNamespace(weight=shared.down_proj.weight),
@@ -676,7 +677,9 @@ def test_frozen_experts_keeps_the_layout_until_a_weight_changes():
         return types.SimpleNamespace(**weights)
 
     mlp = _Mlp()
-    mlp.experts = types.SimpleNamespace(linear_fc1=grouped(512, 256, 0), linear_fc2=grouped(256, 256, 1))
+    mlp.experts = types.SimpleNamespace(
+        linear_fc1=grouped(512, 256, 0), linear_fc2=grouped(256, 256, 1), num_local_experts=3
+    )
     config = types.SimpleNamespace(num_moe_experts=3, qwen4_bit_exact_cache_expert_layout=False)
     assert bit_exact.frozen_experts(mlp, config) is None
 

@@ -10,8 +10,8 @@ pass it along with the residual: the hidden state between layers is the packed r
 ``[residual (n*C) | routed (C) | shared (C) | shared_gate (1) | injection_logits (n)]``. The first layer receives
 the ``[T, 1, C]`` embedding and the final mixer returns ``[T, 1, C]``.
 
-Supported: packed sequences, TP = CP = PP = EP = 1, no sequence parallelism, BF16 parameters. The MoE runs
-without Megatron's router, so there is no auxiliary load-balancing loss. The QSA indexer gets no gradient.
+Supported: packed sequences, TP = CP = PP = ETP = 1, any expert parallel (EP) size, no sequence parallelism, BF16
+parameters. The MoE runs without Megatron's router, so there is no auxiliary load-balancing loss. The QSA indexer gets no gradient.
 
 LoRA has two modes, chosen by ``qwen4_bit_exact_merge_lora`` (copied from ``lora_config.merge_lora``):
 
@@ -251,8 +251,8 @@ def moe_weights(mlp, config, merge: bool = True, stack_experts: bool = True) -> 
         gate_up = torch.stack([_merged(e.linear_fc1) for e in experts.local_experts])
         down = torch.stack([_merged(e.linear_fc2) for e in experts.local_experts])
     else:
-        gate_up = _expert_weights(experts.linear_fc1, config.num_moe_experts)
-        down = _expert_weights(experts.linear_fc2, config.num_moe_experts)
+        gate_up = _expert_weights(experts.linear_fc1, experts.num_local_experts)
+        down = _expert_weights(experts.linear_fc2, experts.num_local_experts)
     shared_gate, shared_up = _merged(shared.linear_fc1, lambda w, dim: w.chunk(2, dim=0), merge)
     shared_down = _merged(shared.linear_fc2, merge=merge)
     return (router.weight, gate_up, down, shared_gate, shared_up, shared_down, shared.gate_weight)
@@ -275,7 +275,7 @@ def frozen_experts(mlp, config) -> Optional[ops.FrozenExperts]:
     linears = [_unwrap(experts.linear_fc1), _unwrap(experts.linear_fc2)]
     if any(adapter is not None for _, adapter in linears):
         return None
-    weights = [[getattr(base, f"weight{i}") for i in range(config.num_moe_experts)] for base, _ in linears]
+    weights = [[getattr(base, f"weight{i}") for i in range(experts.num_local_experts)] for base, _ in linears]
     if any(w.requires_grad for group in weights for w in group):
         return None
 
@@ -354,6 +354,12 @@ def rope_table(config, device) -> Tensor:
 # ------------------------------------------------------------------------------------------------
 # Layer and final mixer
 # ------------------------------------------------------------------------------------------------
+
+
+def expert_parallel_group():
+    from megatron.core import parallel_state
+
+    return parallel_state.get_expert_model_parallel_group()
 
 
 def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
@@ -444,6 +450,7 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
         mlp_in,
         *moe_weights(layer.mlp, config, merge, stack_experts=frozen is None),
         **(dict(frozen_experts=frozen) if frozen is not None else {}),
+        **(dict(ep_group=expert_parallel_group()) if config.expert_model_parallel_size > 1 else {}),
         top_k=config.moe_router_topk,
         **adapters(lambda: moe_lora(layer.mlp)),
     )
@@ -466,12 +473,11 @@ def validate_config(config) -> None:
         "tensor_model_parallel_size": config.tensor_model_parallel_size,
         "context_parallel_size": config.context_parallel_size,
         "pipeline_model_parallel_size": config.pipeline_model_parallel_size,
-        "expert_model_parallel_size": config.expert_model_parallel_size,
         "expert_tensor_parallel_size": config.expert_tensor_parallel_size or 1,
     }
     bad = {k: v for k, v in unsupported.items() if v != 1}
     if bad:
-        raise NotImplementedError(f"qwen4_bit_exact supports only TP = CP = PP = EP = ETP = 1, got {bad}")
+        raise NotImplementedError(f"qwen4_bit_exact supports only TP = CP = PP = ETP = 1, got {bad}")
     if config.sequence_parallel:
         raise NotImplementedError("qwen4_bit_exact does not support sequence parallelism.")
     if config.params_dtype != torch.bfloat16:
