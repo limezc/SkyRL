@@ -48,6 +48,7 @@ if [[ "$shard" == other || "$shard" == all ]]; then
         "$test_root/megatron/test_megatron_lora_models.py" \
         "$test_root/megatron/test_megatron_vlm_init.py" \
         "$test_root/megatron/test_qwen38_qsa_long_context.py" \
+        "$test_root/megatron/test_mtp_draft_loss_tp_pp_cp.py" \
         "$test_root/patches/megatron/test_triton_kernels_int64_offsets.py"
 fi
 
