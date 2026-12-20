@@ -10,8 +10,9 @@ pass it along with the residual: the hidden state between layers is the packed r
 ``[residual (n*C) | routed (C) | shared (C) | shared_gate (1) | injection_logits (n)]``. The first layer receives
 the ``[T, 1, C]`` embedding and the final mixer returns ``[T, 1, C]``.
 
-Supported: packed sequences, TP = CP = PP = ETP = 1, any expert parallel (EP) size, no sequence parallelism, BF16
-parameters. The MoE runs without Megatron's router, so there is no auxiliary load-balancing loss. The QSA indexer gets no gradient.
+Supported: packed sequences, TP = PP = ETP = 1, any expert parallel (EP) and context parallel (CP) size, no
+sequence parallelism, BF16 parameters. Under CP the GDN layers split heads over the CP ranks; the sparse attention
+and PLE layers gather the rows of the sequences and run whole sequences on every CP rank. The MoE runs without Megatron's router, so there is no auxiliary load-balancing loss. The QSA indexer gets no gradient.
 
 LoRA has two modes, chosen by ``qwen4_bit_exact_merge_lora`` (copied from ``lora_config.merge_lora``):
 
@@ -28,6 +29,7 @@ from typing import Optional, Tuple
 import torch
 from torch import Tensor
 
+from skyrl.backends.skyrl_train.kernels.bit_exact import context_parallel as cp_ops
 from skyrl.backends.skyrl_train.kernels.bit_exact import qwen4_ops as ops
 
 # ------------------------------------------------------------------------------------------------
@@ -372,7 +374,19 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
         residual, pending, injection = embedding.repeat(1, n), None, None
     else:
         residual, pending, injection = unpack_carry(hidden_states, c, n)
-    cu, positions = packed_context(packed_seq_params, residual.shape[0], residual.device)
+    layout = getattr(layer, "cp_layout", None)
+    if layout is not None and layout.size == 1:
+        layout = None
+    # Under context parallel (CP) ``residual`` holds this rank's rows. ``cu`` and ``positions`` cover all rows.
+    num_tokens = residual.shape[0] * (layout.size if layout is not None else 1)
+    cu, positions = packed_context(packed_seq_params, num_tokens, residual.device)
+
+    def whole_sequences(op, *rows):
+        """Runs ``op`` on all rows of the sequences (gathered over CP) and keeps this rank's rows."""
+        if layout is None:
+            return op(*rows)
+        out = op(*(cp_ops.gather_sequence(r, layout) for r in rows))
+        return out.index_select(0, layout.positions)
 
     if layer.ple is not None:
         if pending is not None:
@@ -381,19 +395,22 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
         ple = layer.ple
         with torch.no_grad():
             embedding = ple._lookup(ple._ngram_ids(ple._tokens)).to(residual.dtype)
-        residual = ops.ple_op(
+        residual = whole_sequences(
+            lambda res: ops.ple_op(
+                res,
+                embedding,
+                ple.key_proj.weight,
+                ple.value_proj.weight,
+                ple.norm_key.weight,
+                ple.norm_query.weight,
+                ple.norm_conv.weight,
+                ple.conv1d.weight,
+                cu,
+                hc_count=n,
+                eps=eps,
+                dilation=ple.dilation,
+            ),
             residual,
-            embedding,
-            ple.key_proj.weight,
-            ple.value_proj.weight,
-            ple.norm_key.weight,
-            ple.norm_query.weight,
-            ple.norm_conv.weight,
-            ple.conv1d.weight,
-            cu,
-            hc_count=n,
-            eps=eps,
-            dilation=ple.dilation,
         )
 
     attn_hc = hc_weights(layer.attn_hyper_connection)
@@ -421,25 +438,29 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
             head_v_dim=config.linear_value_head_dim,
             eps=eps,
             **adapters(lambda: gdn_lora(layer.self_attention, config)),
+            **(dict(cp_layout=layout) if layout is not None else {}),
         )
     else:
-        attn_out = ops.qsa_op(
+        attn_out = whole_sequences(
+            lambda rows: ops.qsa_op(
+                rows,
+                *attention_weights(layer.self_attention, config, merge),
+                positions,
+                cu,
+                rope_table(config, mixed.device),
+                num_heads=config.num_attention_heads,
+                num_kv_heads=config.num_query_groups,
+                head_dim=config.kv_channels,
+                index_heads=config.qwen4_indexer_n_heads,
+                index_kv_heads=config.qwen4_indexer_kv_heads,
+                index_head_dim=config.qwen4_indexer_head_dim,
+                compress_ratio=config.qwen4_indexer_compress_ratio,
+                indexer_budget=config.qwen4_indexer_budget,
+                mrope_section=tuple(config.qwen4_mrope_section),
+                eps=eps,
+                **adapters(lambda: attention_lora(layer.self_attention, config)),
+            ),
             mixed,
-            *attention_weights(layer.self_attention, config, merge),
-            positions,
-            cu,
-            rope_table(config, mixed.device),
-            num_heads=config.num_attention_heads,
-            num_kv_heads=config.num_query_groups,
-            head_dim=config.kv_channels,
-            index_heads=config.qwen4_indexer_n_heads,
-            index_kv_heads=config.qwen4_indexer_kv_heads,
-            index_head_dim=config.qwen4_indexer_head_dim,
-            compress_ratio=config.qwen4_indexer_compress_ratio,
-            indexer_budget=config.qwen4_indexer_budget,
-            mrope_section=tuple(config.qwen4_mrope_section),
-            eps=eps,
-            **adapters(lambda: attention_lora(layer.self_attention, config)),
         )
 
     residual, mlp_in, injection = ops.hc_combine_and_mix_op(
@@ -471,13 +492,12 @@ def validate_config(config) -> None:
     """Rejects the parallel layouts and options that the bit-exact forward does not reproduce."""
     unsupported = {
         "tensor_model_parallel_size": config.tensor_model_parallel_size,
-        "context_parallel_size": config.context_parallel_size,
         "pipeline_model_parallel_size": config.pipeline_model_parallel_size,
         "expert_tensor_parallel_size": config.expert_tensor_parallel_size or 1,
     }
     bad = {k: v for k, v in unsupported.items() if v != 1}
     if bad:
-        raise NotImplementedError(f"qwen4_bit_exact supports only TP = CP = PP = ETP = 1, got {bad}")
+        raise NotImplementedError(f"qwen4_bit_exact supports only TP = PP = ETP = 1, got {bad}")
     if config.sequence_parallel:
         raise NotImplementedError("qwen4_bit_exact does not support sequence parallelism.")
     if config.params_dtype != torch.bfloat16:

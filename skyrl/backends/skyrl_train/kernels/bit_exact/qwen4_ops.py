@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from skyrl.backends.skyrl_train.kernels.bit_exact import context_parallel as cp_ops
 from skyrl.backends.skyrl_train.kernels.bit_exact import expert_parallel
 from skyrl.backends.skyrl_train.kernels.bit_exact.linear import (
     LoRAKernel,
@@ -500,11 +501,16 @@ def gdn_op(
     lora: Optional[Mapping[str, LoRAFactors]] = None,
     lora_kernel: Optional[LoRAKernel] = None,
     max_lora_rank: int = 0,
+    cp_layout=None,
 ) -> Tensor:
     """GDN linear attention (HF ``Qwen4ExpTextGatedDeltaNet``) on vLLM's SM100 chunk-form prefill kernels.
 
     ``lora`` holds per-request adapters on vLLM's packed projections: ``qkvz`` (slices qkv, z), ``ba`` (slices
     b, a) and ``out``. ``max_lora_rank`` is the engine's.
+
+    ``cp_layout``: context parallel (see ``context_parallel.py``). ``x`` then holds this rank's rows and
+    ``cu_seqlens`` the global sequence bounds. The conv and the delta rule run on whole sequences for
+    ``1 / cp`` of the heads; the projections and the gated norm run on this rank's rows.
 
     Args:
         x: ``[T, C]`` sub-layer input.
@@ -530,6 +536,10 @@ def gdn_op(
         num_k_heads=num_k_heads, head_k_dim=head_k_dim, num_v_heads=num_v_heads, head_v_dim=head_v_dim, eps=eps
     )
     plan = _LoRAPlan(lora, lora_kernel, max_lora_rank)
+    if cp_layout is not None:
+        cp_channels, _, cp_v_heads = gdn_cp_slices(
+            cp_layout, num_k_heads, head_k_dim, num_v_heads, head_v_dim, x.device
+        )
 
     def kernel(inp, wqkv, wz, wb, wa, wconv, alog, dtb, wnorm, wout, *factors):
         adapters = plan.unpack(factors)
@@ -538,13 +548,26 @@ def gdn_op(
         mixed_qkv, z = qkvz.split([qkv_dim, val_dim], dim=-1)
         ba = plan.linear(inp, torch.cat([wb, wa], dim=0), adapters.get("ba"))
         b_proj, a_proj = ba.split([num_v_heads, num_v_heads], dim=-1)
+        hk, hv = num_k_heads, num_v_heads
+        if cp_layout is not None:
+            # All rows of the sequences for this rank's heads; each channel group moves as whole heads.
+            q_l, k_l, v_l = mixed_qkv.split([key_dim, key_dim, val_dim], dim=-1)
+            parts = [
+                cp_ops.heads_to_sequence(p.reshape(t, h, -1), cp_layout).flatten(1)
+                for p, h in ((q_l, hk), (k_l, hk), (v_l, hv))
+            ]
+            mixed_qkv = torch.cat(parts, dim=-1)
+            b_proj = cp_ops.heads_to_sequence(b_proj.unsqueeze(-1), cp_layout).flatten(1)
+            a_proj = cp_ops.heads_to_sequence(a_proj.unsqueeze(-1), cp_layout).flatten(1)
+            hk, hv = hk // cp_layout.size, hv // cp_layout.size
+            wconv, alog, dtb = wconv[cp_channels], alog[cp_v_heads], dtb[cp_v_heads]
         # Slot 0 is vLLM's null block; every sequence starts from an empty conv state.
         conv = causal_conv1d_fn(
             mixed_qkv.transpose(0, 1),
             wconv.squeeze(1),
             None,
             activation="silu",
-            conv_states=inp.new_zeros((num_seqs + 1, wconv.shape[-1] - 1, qkv_dim)).transpose(1, 2),
+            conv_states=inp.new_zeros((num_seqs + 1, wconv.shape[-1] - 1, mixed_qkv.shape[-1])).transpose(1, 2),
             has_initial_state=torch.zeros(num_seqs, dtype=torch.bool, device=inp.device),
             cache_indices=torch.arange(1, num_seqs + 1, dtype=torch.int32, device=inp.device),
             query_start_loc=starts,
@@ -555,7 +578,7 @@ def gdn_op(
             b=b_proj,
             A_log=alog.float(),
             dt_bias=dtb,
-            num_k_heads=num_k_heads,
+            num_k_heads=hk,
             head_k_dim=head_k_dim,
             head_v_dim=head_v_dim,
             apply_l2norm=True,
@@ -568,14 +591,14 @@ def gdn_op(
             v=v,
             g=g,
             beta=beta,
-            initial_state=torch.zeros(
-                (num_seqs, num_v_heads, head_v_dim, head_k_dim), dtype=torch.float32, device=inp.device
-            ),
+            initial_state=torch.zeros((num_seqs, hv, head_v_dim, head_k_dim), dtype=torch.float32, device=inp.device),
             output_final_state=False,
             cu_seqlens=cu_seqlens.to(torch.int64),
             use_cp=False,
             backend="flashinfer",
         )
+        if cp_layout is not None:
+            core = cp_ops.sequence_to_heads(core.reshape(core.shape[-3], hv, head_v_dim), cp_layout)
         normed = layernorm_fn(
             core.reshape(-1, head_v_dim),
             wnorm,
@@ -589,31 +612,102 @@ def gdn_op(
         )
         return plan.linear(normed.reshape(t, val_dim), wout, adapters.get("out"))
 
-    def reference(inp, wqkv, wz, wb, wa, wconv, alog, dtb, wnorm, wout, *factors):
-        return gdn_reference(
-            inp,
-            wqkv,
-            wz,
-            wb,
-            wa,
-            wconv,
-            alog,
-            dtb,
-            wnorm,
-            wout,
-            cu_seqlens,
-            **(
-                dict(delta_rule=delta_rule_reference)
-                if delta_rule_reference is not None
-                else dict(packed_delta_rule=functools.partial(_fla_packed_gated_delta_rule, dtype=inp.dtype))
-            ),
-            lora=plan.unpack(factors),
-            **geometry,
+    def reference(inp, *weights_and_factors):
+        weights, factors = weights_and_factors[:9], weights_and_factors[9:]
+        delta = (
+            dict(delta_rule=delta_rule_reference)
+            if delta_rule_reference is not None
+            else dict(packed_delta_rule=functools.partial(_fla_packed_gated_delta_rule, dtype=inp.dtype))
         )
+        kwargs = dict(lora=plan.unpack(factors), **delta, **geometry)
+        if cp_layout is None:
+            return gdn_reference(inp, *weights, cu_seqlens, **kwargs)
+        return gdn_reference_cp(inp, *weights, cu_seqlens, cp_layout, **kwargs)
 
     return kernel_forward_reference_backward(
         kernel, reference, (x, w_qkv, w_z, w_b, w_a, w_conv, a_log, dt_bias, w_norm, w_out, *plan.tensors)
     )
+
+
+def gdn_cp_slices(layout, num_k_heads: int, head_k_dim: int, num_v_heads: int, head_v_dim: int, device):
+    """``(qkv channels, v channels, v heads)`` of one CP rank's heads, as index tensors.
+
+    The qkv channels index the packed ``[q; k; v]`` (rows of ``w_qkv`` and of the conv weight); the v channels
+    index ``z`` and the input of the output projection.
+    """
+    if num_k_heads % layout.size:
+        raise ValueError(f"GDN has {num_k_heads} key heads, which do not split over CP = {layout.size}")
+    k_heads, v_heads = (cp_ops.head_range(h, layout) for h in (num_k_heads, num_v_heads))
+    v_channels = torch.arange(v_heads.start * head_v_dim, v_heads.stop * head_v_dim, device=device)
+    k_channels = torch.arange(k_heads.start * head_k_dim, k_heads.stop * head_k_dim, device=device)
+    key_dim = num_k_heads * head_k_dim
+    channels = torch.cat([k_channels, key_dim + k_channels, 2 * key_dim + v_channels])
+    return channels, v_channels, torch.arange(v_heads.start, v_heads.stop, device=device)
+
+
+def gdn_reference_cp(
+    x: Tensor,
+    w_qkv: Tensor,
+    w_z: Tensor,
+    w_b: Tensor,
+    w_a: Tensor,
+    w_conv: Tensor,
+    a_log: Tensor,
+    dt_bias: Tensor,
+    w_norm: Tensor,
+    w_out: Tensor,
+    cu_seqlens: Tensor,
+    layout,
+    *,
+    num_k_heads: int,
+    head_k_dim: int,
+    num_v_heads: int,
+    head_v_dim: int,
+    lora: Optional[Mapping[str, LoRAFactors]] = None,
+    **kwargs,
+) -> Tensor:
+    """``gdn_reference`` under context parallel: ``x`` holds this rank's rows, ``cu_seqlens`` the global bounds.
+
+    Every rank runs its own heads on all rows. The output projection sums over heads, so the partial outputs of
+    the ranks add up to the output; ``reduce_sequence`` adds them on the rank that holds each row.
+    """
+    channels, v_channels, v_heads = gdn_cp_slices(layout, num_k_heads, head_k_dim, num_v_heads, head_v_dim, x.device)
+    partial = gdn_reference(
+        cp_ops.gather_sequence(x, layout),
+        w_qkv[channels],
+        w_z[v_channels],
+        w_b[v_heads],
+        w_a[v_heads],
+        w_conv[channels],
+        a_log[v_heads],
+        dt_bias[v_heads],
+        w_norm,
+        w_out[:, v_channels],
+        cu_seqlens,
+        num_k_heads=num_k_heads // layout.size,
+        head_k_dim=head_k_dim,
+        num_v_heads=num_v_heads // layout.size,
+        head_v_dim=head_v_dim,
+        lora=_slice_gdn_lora(lora or {}, channels, v_channels, v_heads),
+        **kwargs,
+    )
+    return cp_ops.reduce_sequence(partial, layout)
+
+
+def _slice_gdn_lora(lora: Mapping[str, LoRAFactors], channels: Tensor, v_channels: Tensor, v_heads: Tensor) -> dict:
+    """The GDN adapters restricted to one CP rank's heads: output rows of the input projections, input columns of
+    the output projection."""
+    out = {}
+    if "qkvz" in lora:
+        f = lora["qkvz"]
+        out["qkvz"] = f._replace(b=(f.b[0][channels], f.b[1][v_channels]))
+    if "ba" in lora:
+        f = lora["ba"]
+        out["ba"] = f._replace(b=(f.b[0][v_heads], f.b[1][v_heads]))
+    if "out" in lora:
+        f = lora["out"]
+        out["out"] = f._replace(a=(f.a[0][:, v_channels],))
+    return out
 
 
 # ------------------------------------------------------------------------------------------------

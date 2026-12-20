@@ -127,7 +127,9 @@ class _ReferenceOps:
         return ops.ple_reference(residual, embedding, *weights_and_cu, hc_count=hc_count, eps=eps, dilation=dilation)
 
     @staticmethod
-    def gdn_op(x, *weights_and_cu, lora=None, lora_kernel=None, max_lora_rank=0, **geometry):
+    def gdn_op(x, *weights_and_cu, lora=None, lora_kernel=None, max_lora_rank=0, cp_layout=None, **geometry):
+        if cp_layout is not None:
+            return ops.gdn_reference_cp(x, *weights_and_cu, cp_layout, lora=lora, **geometry)
         return ops.gdn_reference(x, *weights_and_cu, lora=lora, **geometry)
 
     @staticmethod
@@ -244,6 +246,81 @@ def test_wired_stack_matches_hf(monkeypatch):
             hidden = bit_exact.layer_forward(layer, hidden, packed)
         got = bit_exact.final_mixer_forward(mixer, hidden)[:, 0]
     torch.testing.assert_close(got, expected, rtol=2e-3, atol=2e-4)
+
+
+def _tensors_needing_grad(obj, seen=None):
+    """Every tensor that needs a gradient under ``obj`` (modules and namespaces), once each."""
+    seen = {} if seen is None else seen
+    if isinstance(obj, torch.Tensor):
+        if obj.requires_grad:
+            seen.setdefault(id(obj), obj)
+    elif isinstance(obj, torch.nn.Module):
+        for p in obj.parameters():
+            _tensors_needing_grad(p, seen)
+    elif isinstance(obj, types.SimpleNamespace):
+        for v in vars(obj).values():
+            _tensors_needing_grad(v, seen)
+    return list(seen.values())
+
+
+def _wired_cp_worker(rank, world_size, init_file):
+    import torch.distributed as dist
+
+    from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp.context_parallel import (
+        CPLayout,
+    )
+
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
+    torch.cuda.current_device = lambda: "cpu"  # megatron-core's gather allocates on the current CUDA device
+    bit_exact.ops = _ReferenceOps
+    c = _hf_config()
+    ref = hf.Qwen4ExpTextModel(c)
+    _randomize(ref)
+    cfg = _megatron_config(c)
+    torch.manual_seed(1)
+    cu = torch.tensor([0, 16, 40])  # sequence lengths are multiples of 2 * CP
+    tokens = torch.randint(10, c.vocab_size, (int(cu[-1]),))
+    tokens[[4, 5, 20]] = EOS
+    packed = types.SimpleNamespace(cu_seqlens_q=cu, cu_seqlens_q_padded=cu)
+    layout = CPLayout.build(cu, dist.group.WORLD)
+    grad_out = torch.randn(int(cu[-1]), H)
+
+    def run(cp):
+        layers = [_megatron_layer(layer, cfg, i, tokens, cu) for i, layer in enumerate(ref.layers)]
+        for layer in layers:
+            layer.cp_layout = layout if cp else None
+            if cp and layer.ple is not None:
+                layer.ple.set_tokens(tokens[layout.positions], cu, layout)
+        mixer = _gated_residual(ref.hyper_connection_mixer, cfg, final=True)
+        mixer.hc_norm.eps = c.rms_norm_eps
+        rows = layout.positions if cp else slice(None)
+        hidden = ref.embed_tokens(tokens)[rows][:, None]
+        for layer in layers:
+            hidden = bit_exact.layer_forward(layer, hidden, packed)
+        out = bit_exact.final_mixer_forward(mixer, hidden)[:, 0]
+        weights = _tensors_needing_grad(types.SimpleNamespace(ref=ref, layers=layers, mixer=mixer))
+        grads = torch.autograd.grad(out, weights, grad_outputs=grad_out[rows], allow_unused=True)
+        return out.detach(), {tuple(w.shape) + (i,): g for i, (w, g) in enumerate(zip(weights, grads))}
+
+    out_one, grads_one = run(cp=False)
+    out_cp, grads_cp = run(cp=True)
+    torch.testing.assert_close(out_cp, out_one[layout.positions], rtol=1e-4, atol=1e-5)
+    assert grads_one.keys() == grads_cp.keys()
+    for key, g_one in grads_one.items():
+        g_cp = grads_cp[key]
+        if g_one is None:
+            assert g_cp is None, key
+            continue
+        g_cp = g_cp.clone()
+        dist.all_reduce(g_cp)  # data parallel over CP sums the ranks
+        # The ranks add their parts in another order than one rank does: compare in norm, not element-wise.
+        assert (g_cp - g_one).norm() <= 1e-4 * g_one.norm(), key
+
+
+def test_wired_stack_under_cp_matches_one_rank(tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(_wired_cp_worker, args=(2, str(tmp_path / "init")), nprocs=2)
 
 
 def test_attention_weight_views_match_hf():
