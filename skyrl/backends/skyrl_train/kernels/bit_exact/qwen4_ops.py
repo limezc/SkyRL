@@ -23,6 +23,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from skyrl.backends.skyrl_train.kernels.bit_exact import context_parallel as cp_ops
 from skyrl.backends.skyrl_train.kernels.bit_exact import expert_parallel
+from skyrl.backends.skyrl_train.kernels.bit_exact import native_backward as native
 from skyrl.backends.skyrl_train.kernels.bit_exact.linear import (
     LoRAKernel,
     stack_lora_factors,
@@ -226,25 +227,44 @@ def gdn_reference(
     delta_rule: Callable[[Tensor, Tensor, Tensor, Tensor, Tensor], Tensor] = gated_delta_rule_reference,
     packed_delta_rule: Optional[Callable[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor], Tensor]] = None,
     lora: Optional[Mapping[str, LoRAFactors]] = None,
+    native_core: bool = False,
 ) -> Tensor:
     """HF ``Qwen4ExpTextGatedDeltaNet`` on packed tokens: projections, short conv, delta rule, gated norm.
 
     ``lora`` keys: ``qkvz`` (slices qkv, z), ``ba`` (slices b, a), ``out``.
 
     ``delta_rule`` runs on one sequence. ``packed_delta_rule`` replaces it when given: it takes the tensors of
-    all sequences and ``cu_seqlens``.
+    all sequences and ``cu_seqlens``. ``native_core`` replaces the conv, the gates and the delta rule with
+    Invariant-kernel's kernels (``native_backward.gdn_core``).
     """
     lora = lora or {}
     t = x.shape[0]
     key_dim, val_dim = num_k_heads * head_k_dim, num_v_heads * head_v_dim
-    conv = _causal_depthwise_conv(lora_linear_reference(x, w_qkv, lora.get("qkvz"), 0), w_conv, cu_seqlens)
+    qkv = lora_linear_reference(x, w_qkv, lora.get("qkvz"), 0)
+    a_proj = lora_linear_reference(x, w_a, lora.get("ba"), 1)
+    b_proj = lora_linear_reference(x, w_b, lora.get("ba"), 0)
+    if native_core:
+        core = native.gdn_core(
+            qkv.to(x.dtype),
+            w_conv,
+            a_proj.to(x.dtype),
+            b_proj.to(x.dtype),
+            a_log,
+            dt_bias,
+            cu_seqlens,
+            num_k_heads=num_k_heads,
+            num_v_heads=num_v_heads,
+        )
+        core = core.reshape(t, num_v_heads, head_v_dim).float()
+        return _gdn_output(x, core, w_z, w_norm, w_out, lora, num_v_heads, head_v_dim, eps)
+    conv = _causal_depthwise_conv(qkv, w_conv, cu_seqlens)
     q, k, v = conv.split([key_dim, key_dim, val_dim], dim=-1)
     repeat = num_v_heads // num_k_heads
     q = _l2norm(q.view(t, num_k_heads, head_k_dim)).repeat_interleave(repeat, dim=1)
     k = _l2norm(k.view(t, num_k_heads, head_k_dim)).repeat_interleave(repeat, dim=1)
     v = v.view(t, num_v_heads, head_v_dim)
-    g = -a_log.float().exp() * F.softplus(lora_linear_reference(x, w_a, lora.get("ba"), 1).float() + dt_bias.float())
-    beta = torch.sigmoid(lora_linear_reference(x, w_b, lora.get("ba"), 0).float())
+    g = -a_log.float().exp() * F.softplus(a_proj.float() + dt_bias.float())
+    beta = torch.sigmoid(b_proj.float())
 
     if packed_delta_rule is not None:
         core = packed_delta_rule(q, k, v, g, beta, cu_seqlens).float()
@@ -253,10 +273,16 @@ def gdn_reference(
         core = torch.cat(
             [delta_rule(q[s:e], k[s:e], v[s:e], g[s:e], beta[s:e]) for s, e in zip(bounds[:-1], bounds[1:])], dim=0
         ).float()
+    return _gdn_output(x, core, w_z, w_norm, w_out, lora, num_v_heads, head_v_dim, eps)
+
+
+def _gdn_output(x, core, w_z, w_norm, w_out, lora, num_v_heads, head_v_dim, eps) -> Tensor:
+    """The gated RMS norm of the delta-rule output ``core`` (``[T, Hv, Dv]``, FP32) and the output projection."""
+    t = x.shape[0]
     normed = core * torch.rsqrt(_mean_square(core) + eps) * w_norm.float()
     z = lora_linear_reference(x, w_z, lora.get("qkvz"), 1)
     gated = normed * torch.sigmoid(z.float().view(t, num_v_heads, head_v_dim))
-    return lora_linear_reference(gated.reshape(t, val_dim).to(w_out.dtype), w_out, lora.get("out"))
+    return lora_linear_reference(gated.reshape(t, num_v_heads * head_v_dim).to(w_out.dtype), w_out, lora.get("out"))
 
 
 def ple_reference(
@@ -517,6 +543,7 @@ def gdn_op(
     lora_kernel: Optional[LoRAKernel] = None,
     max_lora_rank: int = 0,
     cp_layout=None,
+    native_backward: bool = False,
 ) -> Tensor:
     """GDN linear attention (HF ``Qwen4ExpTextGatedDeltaNet``) on vLLM's SM100 chunk-form prefill kernels.
 
@@ -533,6 +560,7 @@ def gdn_op(
         w_conv: ``[2 * key_dim + value_dim, 1, K]`` short conv weight.
         delta_rule_reference: The delta rule the backward differentiates, for one sequence. Defaults to
             flash-linear-attention's chunked kernel on all sequences, in the dtype of ``x``.
+        native_backward: Differentiate Invariant-kernel's conv and delta rule instead (``native_backward.py``).
     """
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -629,11 +657,12 @@ def gdn_op(
 
     def reference(inp, *weights_and_factors):
         weights, factors = weights_and_factors[:9], weights_and_factors[9:]
-        delta = (
-            dict(delta_rule=delta_rule_reference)
-            if delta_rule_reference is not None
-            else dict(packed_delta_rule=functools.partial(_fla_packed_gated_delta_rule, dtype=inp.dtype))
-        )
+        if native_backward:
+            delta = dict(native_core=True)
+        elif delta_rule_reference is not None:
+            delta = dict(delta_rule=delta_rule_reference)
+        else:
+            delta = dict(packed_delta_rule=functools.partial(_fla_packed_gated_delta_rule, dtype=inp.dtype))
         kwargs = dict(lora=plan.unpack(factors), **delta, **geometry)
         if cp_layout is None:
             return gdn_reference(inp, *weights, cu_seqlens, **kwargs)
@@ -1254,6 +1283,7 @@ def moe_reference(
     experts: Optional[Tensor] = None,
     ep_group=None,
     ep_counts: Optional[List[int]] = None,
+    native_routed: bool = False,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """HF ``Qwen4ExpTextSparseMoeBlock``, unmerged: ``(routed, shared, shared_gate)``.
 
@@ -1267,6 +1297,8 @@ def moe_reference(
 
     ``ep_group``: with more than one rank, ``w_gate_up`` and ``w_down`` hold this rank's experts only, and
     ``ep_counts`` holds the token count of every rank. ``experts`` then covers the tokens of all ranks.
+
+    ``native_routed``: compute the routed experts with Invariant-kernel's MoE (``native_backward.routed_moe``).
     """
     lora = lora or {}
     t, hidden = x.shape
@@ -1276,6 +1308,20 @@ def moe_reference(
     )
     shared = lora_linear_reference(shared_act, w_shared_down, lora.get("shared_down"))
     shared_gate = F.linear(x.float(), w_shared_expert_gate.float()).to(x.dtype)
+    if native_routed:
+        is_ep = expert_parallel.group_size(ep_group) > 1
+        if experts is not None and is_ep:
+            experts = native.local_rows(experts, ep_counts, ep_group)
+        logits = F.linear(x, w_router).float()
+        _, own_experts = torch.topk(logits, k=top_k, dim=-1)
+        if experts is None:
+            experts = own_experts
+        else:
+            experts = experts.long()
+            experts = torch.where((experts >= 0).all(dim=-1, keepdim=True), experts, own_experts)
+        weights = torch.softmax(logits.gather(-1, experts), dim=-1)
+        routed = native.routed_moe(x, w_gate_up, w_down, weights, experts, ep_group if is_ep else None)
+        return routed.to(x.dtype), shared, shared_gate
     if expert_parallel.group_size(ep_group) > 1:
         routed = _routed_reference_ep(x, w_router, w_gate_up, w_down, top_k, experts, ep_group, ep_counts)
         return routed, shared, shared_gate
@@ -1439,6 +1485,7 @@ def moe_op(
     ep_group=None,
     ep_counts: Optional[List[int]] = None,
     engine_ep_size: int = 1,
+    native_backward: bool = False,
     merge_shared: bool = False,
 ):
     """MoE block on vLLM's BF16 TRT-LLM expert kernel with the fixed-order finalize.
@@ -1453,6 +1500,9 @@ def moe_op(
     experts ``[r * E_local, (r + 1) * E_local)``. See ``expert_parallel.py`` for how the ranks share the work.
     All ranks of the group must call this op together. ``ep_counts``: the token count of every rank of the
     group, in rank order. Pass it to skip the all-gather and the device sync that compute it.
+
+    ``native_backward``: the gradient reference runs the routed experts on Invariant-kernel's MoE
+    (``native_backward.routed_moe``).
 
     ``engine_ep_size``: the expert parallel size of the rollout engine, which changes its bits. An engine at EP
     ``n`` gives each of its ranks the experts of one group of ``E / n``. Each rank sums its own pairs of a token
@@ -1580,6 +1630,7 @@ def moe_op(
             experts=selected_experts[0] if selected_experts else None,
             ep_group=ep_group,
             ep_counts=ep_counts,
+            native_routed=native_backward,
         )
         return _moe_block_output_reference(out) if merge_shared else out
 

@@ -66,6 +66,8 @@ class Qwen4ExpModelProvider(GPTModelProvider):
     # True when the engines run data or expert parallel > 1: vLLM then adds the shared expert to the routed output
     # inside the MoE block. Copied by the config check.
     qwen4_bit_exact_engine_merges_shared: bool = False
+    # The GDN and MoE gradient references run on Invariant-kernel's SM100 kernels (kernels/bit_exact/native_backward.py).
+    qwen4_bit_exact_native_backward: bool = False
     qwen4_bit_exact_max_lora_rank: int = 0
     # Rows of the RoPE table of the bit-exact forward: the longest sequence it can run.
     qwen4_bit_exact_max_positions: int = 262144

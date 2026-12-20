@@ -394,6 +394,16 @@ def _engine_block(pending, merged: bool):
     return pending[0] if merged else pending
 
 
+def _native_backward(config) -> dict:
+    """``native_backward=True`` for the GDN and MoE ops when ``qwen4_bit_exact_native_backward`` is set."""
+    if not getattr(config, "qwen4_bit_exact_native_backward", False):
+        return {}
+    from skyrl.backends.skyrl_train.kernels.bit_exact import native_backward
+
+    native_backward.require()
+    return dict(native_backward=True)
+
+
 def expert_parallel_group():
     from megatron.core import parallel_state
 
@@ -459,6 +469,7 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
         )
 
     per_request = per_request_lora(config, mixed.device)
+    native = _native_backward(config)
     merge = per_request is None
 
     def adapters(factors):
@@ -476,6 +487,7 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
             eps=eps,
             **adapters(lambda: gdn_lora(layer.self_attention, config)),
             **(dict(cp_layout=layout) if layout is not None else {}),
+            **native,
         )
     else:
         attn_out = ops.qsa_op(
@@ -522,6 +534,7 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
         **(dict(merge_shared=True) if merge_shared else {}),
         top_k=config.moe_router_topk,
         **adapters(lambda: moe_lora(layer.mlp)),
+        **native,
     )
     if merge_shared:
         # The merged output rides in the routed slot of the carry; the next layer reads that slot alone.
