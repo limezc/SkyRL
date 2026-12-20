@@ -146,7 +146,7 @@ def test_gdn_matches_the_reference_and_has_gradients():
         cosine = torch.nn.functional.cosine_similarity(got.float().flatten(), want.float().flatten(), dim=0)
         # The decay parameters (a_log, dt_bias, w_a) are the sensitive ones: the delta rule kernel gives a
         # wrong gradient for them when it gets FP32 inputs.
-        assert cosine > 0.999, cosine
+        assert cosine > 0.9998, cosine
 
 
 def test_ple_sequences_do_not_depend_on_packing_and_match_the_reference():
