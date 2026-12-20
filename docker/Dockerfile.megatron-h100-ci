@@ -1,0 +1,11 @@
+# The H100 CI image: the megatron image with CUDA forward compatibility turned on.
+# TEMPORARY: remove this file when the CI H100 nodes run an NVIDIA driver >= R595, and point
+# ci/anyscale_gpu_ci_h100.yaml back at the megatron image.
+# The CI H100 nodes run a 580 driver (CUDA 13.0), and the vLLM 0.35 wheel is built with CUDA 13.2. Without the
+# forward compatibility libraries, vLLM's PTX-only kernels (for example Marlin) fail with
+# cudaErrorUnsupportedPtxVersion. NVIDIA does not support these libraries on drivers >= R610, so only this CI image
+# puts them on LD_LIBRARY_PATH.
+ARG BASE_IMAGE=novaskyai/skyrl-train-ray-2.60.1-py3.12-cu13.0-megatron
+FROM ${BASE_IMAGE}
+
+ENV LD_LIBRARY_PATH=/usr/local/cuda-13.2/compat:${LD_LIBRARY_PATH}
