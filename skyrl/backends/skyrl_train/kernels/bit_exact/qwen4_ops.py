@@ -170,15 +170,21 @@ def _l2norm(x: Tensor, eps: float = 1e-6) -> Tensor:
 
 
 def _causal_depthwise_conv(x: Tensor, weight: Tensor, cu_seqlens: Tensor, dilation: int = 1) -> Tensor:
-    """SiLU of a causal depthwise conv over each packed sequence. ``x``: ``[T, C]``, ``weight``: ``[C, 1, K]``."""
-    t, taps = x.shape[0], weight.shape[-1]
+    """SiLU of a causal depthwise conv over each packed sequence. ``x``: ``[T, C]``, ``weight``: ``[C, 1, K]``.
+
+    One ``conv1d`` over all sequences: each sequence gets its left padding of zeros in a longer buffer, so no
+    tap reads a token of the sequence before.
+    """
+    pad = (weight.shape[-1] - 1) * dilation
     cu_seqlens = cu_seqlens.to(x.device).long()
-    starts = torch.repeat_interleave(cu_seqlens[:-1], cu_seqlens.diff())
-    # Tap j of token i reads token i - (K - 1 - j) * dilation, or zero before the start of the sequence.
-    back = (taps - 1 - torch.arange(taps, device=x.device)) * dilation
-    source = torch.arange(t, device=x.device)[:, None] - back[None, :]
-    window = x.float()[source.clamp(min=0)] * (source >= starts[:, None])[:, :, None]
-    return F.silu(torch.einsum("tkc,ck->tc", window, weight.float()[:, 0, :]))
+    num_seqs = cu_seqlens.numel() - 1
+    sequence = torch.repeat_interleave(torch.arange(num_seqs, device=x.device), cu_seqlens.diff())
+    padded_row = torch.arange(x.shape[0], device=x.device) + pad * (sequence + 1)
+    padded = x.new_zeros((x.shape[0] + pad * num_seqs, x.shape[1]), dtype=torch.float32)
+    padded = padded.index_copy(0, padded_row, x.float())
+    out = F.conv1d(padded.T[None], weight.float(), dilation=dilation, groups=x.shape[-1])[0].T
+    # Output row r ends its window at padded row r + pad.
+    return F.silu(out.index_select(0, padded_row - pad))
 
 
 def gdn_reference(
