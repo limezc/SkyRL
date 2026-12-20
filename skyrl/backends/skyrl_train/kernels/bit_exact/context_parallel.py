@@ -21,8 +21,10 @@ from torch import Tensor
 
 def _all_to_all(chunks: Tensor, group) -> Tensor:
     """``out[s]`` = chunk ``rank`` of source rank ``s``, for ``chunks`` of shape ``[size, ...]``."""
+    # ``empty_like`` keeps the strides of its input: make ``chunks`` contiguous first, so ``out`` is too.
+    chunks = chunks.contiguous()
     out = torch.empty_like(chunks)
-    dist.all_to_all_single(out, chunks.contiguous(), group=group)
+    dist.all_to_all_single(out, chunks, group=group)
     return out
 
 

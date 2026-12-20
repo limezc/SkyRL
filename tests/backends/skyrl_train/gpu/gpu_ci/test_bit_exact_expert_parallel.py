@@ -55,7 +55,7 @@ def _worker(rank, world, init_file, frozen):
     start, count = sum(counts[:rank]), counts[rank]
     total = sum(counts)
     x_all = _randn(total, C, seed=0)
-    grad_all = _randn(total, 3 * C + 1, seed=1, scale=0.01)
+    grad_all = _randn(total, 2 * C + 1, seed=1, scale=0.01)  # routed, shared, shared_gate
     per_rank = EXPERTS // world
     local = slice(rank * per_rank, (rank + 1) * per_rank)
 
