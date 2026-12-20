@@ -99,6 +99,9 @@ TINKER_API_KEY=tml-dummy uv run --extra tinker --with-editable "$COOKBOOK_DIR[ma
   behavior_if_log_dir_exists=delete
 
 cd "$SKYRL_REPO_ROOT"
+# Read the final step's history row (progress/done_frac == 1), not the W&B run summary: right
+# after the run ends the summary can still hold the metrics of an earlier step.
 uv run --isolated --extra fsdp "$SCRIPT_DIR/get_summary.py" \
   --run_name "$RUN_NAME" --project_name "$PROJECT_NAME" \
+  --wait_for_finished --done_frac_key "progress/done_frac" \
   --asserts "env/all/reward/total >= $REWARD_MIN_VALUE" "optim/kl_sample_train_v2 <= $KL_MAX_VALUE"
