@@ -19,8 +19,7 @@ Backends:
   driven through its ``RemoteInferenceClient``.
 - ``VLLMTeacherClient``: one vLLM endpoint you run (``trainer.teacher.backend="vllm"``).
 
-The request needs vLLM >= 0.32 with the V2 model runner. SkyRL pins 0.32.0, so only a server you run can
-differ, which ``preflight`` catches.
+Note: The request needs vLLM >= 0.32 with the V2 model runner.
 """
 
 from __future__ import annotations

@@ -64,7 +64,6 @@ class OPDExp(BasePPOExp):
 
     def _setup_trainer(self) -> RayPPOTrainer:
         self._teacher_client = self.get_teacher_client()
-        teacher_client = self._teacher_client
 
         async def preflight() -> None:
             # TODO (kyuds): consider checking the teacher's tokenizer against the student's here.
@@ -72,9 +71,9 @@ class OPDExp(BasePPOExp):
             try:
                 # One scoring request before the student and the trainer load, so a teacher
                 # server that cannot run OPD's request fails here with what it needs.
-                await teacher_client.preflight(teacher_logprob_width(self.cfg), teacher_topk(self.cfg))
+                await self._teacher_client.preflight(teacher_logprob_width(self.cfg), teacher_topk(self.cfg))
             finally:
-                await teacher_client.aclose()  # its sessions are bound to this short-lived loop
+                await self._teacher_client.aclose()  # its sessions are bound to this short-lived loop
 
         asyncio.run(preflight())
         return super()._setup_trainer()
