@@ -63,6 +63,10 @@ class Qwen4ExpModelProvider(GPTModelProvider):
     qwen4_bit_exact_max_lora_rank: int = 0
     # Rows of the RoPE table of the bit-exact forward: the longest sequence it can run.
     qwen4_bit_exact_max_positions: int = 262144
+    # Keep the routed expert weights of every layer in the MoE kernel's layout between calls, while they are
+    # frozen and have no adapter (LoRA that leaves out the routed experts). It saves the conversion in every
+    # forward and costs a second copy of those weights on the trainer GPU (about 64 GB for Qwen4-35B-A3B).
+    qwen4_bit_exact_cache_expert_layout: bool = False
 
     def provide(self, pre_process=None, post_process=None, vp_stage=None):
         if self.qwen4_bit_exact:

@@ -662,3 +662,36 @@ def test_per_request_lora_factors_follow_vllm_slices_and_reject_routed_experts()
     bit_exact.moe_weights(mlp, cfg, merge=True)
     with pytest.raises(NotImplementedError, match="routed experts"):
         bit_exact.moe_weights(mlp, cfg, merge=False)
+
+
+def test_frozen_experts_keeps_the_layout_until_a_weight_changes():
+    pytest.importorskip("flashinfer")
+
+    class _Mlp(torch.nn.Module):
+        pass
+
+    def grouped(out_dim, in_dim, seed):
+        g = torch.Generator().manual_seed(seed)
+        weights = {f"weight{i}": torch.randn(out_dim, in_dim, generator=g).bfloat16() for i in range(3)}
+        return types.SimpleNamespace(**weights)
+
+    mlp = _Mlp()
+    mlp.experts = types.SimpleNamespace(linear_fc1=grouped(512, 256, 0), linear_fc2=grouped(256, 256, 1))
+    config = types.SimpleNamespace(num_moe_experts=3, qwen4_bit_exact_cache_expert_layout=False)
+    assert bit_exact.frozen_experts(mlp, config) is None
+
+    config.qwen4_bit_exact_cache_expert_layout = True
+    first = bit_exact.frozen_experts(mlp, config)
+    gate_up, down = first.plain()
+    assert gate_up.shape == (3, 512, 256) and down.shape == (3, 256, 256)
+    for got, want in zip(first.block_layout, ops.moe_block_layout(gate_up, down)):
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+    assert bit_exact.frozen_experts(mlp, config).block_layout[0] is first.block_layout[0]
+
+    mlp.experts.linear_fc2.weight1.mul_(2.0)
+    changed = bit_exact.frozen_experts(mlp, config)
+    assert changed.block_layout[1] is not first.block_layout[1]
+    assert not torch.equal(changed.block_layout[1], first.block_layout[1])
+
+    mlp.experts.linear_fc1.weight0.requires_grad_()
+    assert bit_exact.frozen_experts(mlp, config) is None

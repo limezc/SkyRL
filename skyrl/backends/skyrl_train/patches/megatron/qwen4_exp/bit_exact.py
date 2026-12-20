@@ -22,6 +22,7 @@ LoRA has two modes, chosen by ``qwen4_bit_exact_merge_lora`` (copied from ``lora
   vLLM has no LoRA path for the routed experts on the bit-exact MoE kernel.
 """
 
+import weakref
 from typing import Optional, Tuple
 
 import torch
@@ -223,7 +224,7 @@ def _expert_weights(linear, num_experts: int) -> Tensor:
     return torch.stack([merge_lora(w, *_lora_factors(adapter, i)) for i, w in enumerate(weights)])
 
 
-def moe_weights(mlp, config, merge: bool = True) -> Tuple[Tensor, ...]:
+def moe_weights(mlp, config, merge: bool = True, stack_experts: bool = True) -> Tuple[Optional[Tensor], ...]:
     """``(router, gate_up [E, 2I, C], down [E, C, I], shared_gate, shared_up, shared_down, shared_expert_gate)``.
 
     Megatron's ``linear_fc1`` holds ``[gate; up]`` at TP = 1, as the HF ``gate_up_proj`` does. The shared
@@ -244,7 +245,9 @@ def moe_weights(mlp, config, merge: bool = True) -> Tuple[Tensor, ...]:
             "LoRA path for them on the bit-exact MoE kernel. Exclude them from the LoRA targets, or use "
             "lora_config.merge_lora=true."
         )
-    if hasattr(experts, "local_experts"):
+    if not stack_experts:
+        gate_up = down = None
+    elif hasattr(experts, "local_experts"):
         gate_up = torch.stack([_merged(e.linear_fc1) for e in experts.local_experts])
         down = torch.stack([_merged(e.linear_fc2) for e in experts.local_experts])
     else:
@@ -253,6 +256,37 @@ def moe_weights(mlp, config, merge: bool = True) -> Tuple[Tensor, ...]:
     shared_gate, shared_up = _merged(shared.linear_fc1, lambda w, dim: w.chunk(2, dim=0), merge)
     shared_down = _merged(shared.linear_fc2, merge=merge)
     return (router.weight, gate_up, down, shared_gate, shared_up, shared_down, shared.gate_weight)
+
+
+_EXPERT_LAYOUTS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def frozen_experts(mlp, config) -> Optional[ops.FrozenExperts]:
+    """The routed expert weights of ``mlp`` in the MoE kernel's layout, kept between calls, or None.
+
+    None when the cache is off, or when an expert weight can change in training: it needs a gradient or has an
+    adapter. A weight written in place (a checkpoint load) makes the next call convert again.
+    """
+    if not getattr(config, "qwen4_bit_exact_cache_expert_layout", False):
+        return None
+    experts = mlp.experts
+    if hasattr(experts, "local_experts"):
+        return None
+    linears = [_unwrap(experts.linear_fc1), _unwrap(experts.linear_fc2)]
+    if any(adapter is not None for _, adapter in linears):
+        return None
+    weights = [[getattr(base, f"weight{i}") for i in range(config.num_moe_experts)] for base, _ in linears]
+    if any(w.requires_grad for group in weights for w in group):
+        return None
+
+    def plain():
+        return torch.stack(weights[0]), torch.stack(weights[1])
+
+    versions = tuple(w._version for group in weights for w in group)
+    entry = _EXPERT_LAYOUTS.get(mlp)
+    if entry is None or entry[0] != versions:
+        entry = _EXPERT_LAYOUTS[mlp] = (versions, ops.moe_block_layout(*plain()))
+    return ops.FrozenExperts(block_layout=entry[1], plain=plain)
 
 
 def moe_lora(mlp) -> dict:
@@ -405,9 +439,11 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
     residual, mlp_in, injection = ops.hc_combine_and_mix_op(
         residual, attn_out, injection, *hc_weights(layer.mlp_hyper_connection), hc_count=n, eps=eps
     )
+    frozen = frozen_experts(layer.mlp, config)
     routed, shared, shared_gate = ops.moe_op(
         mlp_in,
-        *moe_weights(layer.mlp, config, merge),
+        *moe_weights(layer.mlp, config, merge, stack_experts=frozen is None),
+        **(dict(frozen_experts=frozen) if frozen is not None else {}),
         top_k=config.moe_router_topk,
         **adapters(lambda: moe_lora(layer.mlp)),
     )

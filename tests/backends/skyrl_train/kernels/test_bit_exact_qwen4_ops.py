@@ -378,16 +378,16 @@ def test_lora_linear_reference_equals_the_merged_linear():
         ops._LoRAPlan({"qkv": factors}, None, 0)
 
 
-def test_moe_block_layout_has_the_same_bytes_as_the_vllm_conversion():
+def testmoe_block_layout_has_the_same_bytes_as_the_vllm_conversion():
     pytest.importorskip("flashinfer")
     unquantized = pytest.importorskip("vllm.model_executor.layers.fused_moe.oracle.unquantized")
-    from skyrl.backends.skyrl_train.kernels.bit_exact.qwen4_ops import _moe_block_layout
+    from skyrl.backends.skyrl_train.kernels.bit_exact.qwen4_ops import moe_block_layout
 
     g = torch.Generator().manual_seed(0)
     w_gate_up = torch.randn(3, 512, 256, generator=g).bfloat16()
     w_down = torch.randn(3, 256, 256, generator=g).bfloat16()
     before = w_gate_up.clone(), w_down.clone()
-    got = _moe_block_layout(w_gate_up, w_down)
+    got = moe_block_layout(w_gate_up, w_down)
     assert torch.equal(w_gate_up, before[0]) and torch.equal(w_down, before[1])
 
     want = unquantized.convert_moe_weights_to_flashinfer_trtllm_block_layout(

@@ -1114,11 +1114,22 @@ def moe_reference(
     return routed.to(x.dtype), shared, shared_gate
 
 
+class FrozenExperts(NamedTuple):
+    """Expert weights that get no gradient, for ``moe_op``.
+
+    ``block_layout``: the output of ``moe_block_layout``. ``plain``: returns ``(w_gate_up, w_down)``; the gradient
+    reference calls it.
+    """
+
+    block_layout: Tuple[Tensor, Tensor]
+    plain: Callable[[], Tuple[Tensor, Tensor]]
+
+
 _MOE_PERMUTE_CACHE: dict = {}
 _MOE_BLOCK_BYTES = 128
 
 
-def _moe_block_layout(w_gate_up: Tensor, w_down: Tensor) -> Tuple[Tensor, Tensor]:
+def moe_block_layout(w_gate_up: Tensor, w_down: Tensor) -> Tuple[Tensor, Tensor]:
     """Copies of the expert weights in FlashInfer's TRT-LLM block layout: ``[E, blocks, rows, block]``.
 
     Same bytes as vLLM's ``convert_moe_weights_to_flashinfer_trtllm_block_layout``, which converts one expert
@@ -1151,8 +1162,8 @@ def _moe_block_layout(w_gate_up: Tensor, w_down: Tensor) -> Tuple[Tensor, Tensor
 def moe_op(
     x: Tensor,
     w_router: Tensor,
-    w_gate_up: Tensor,
-    w_down: Tensor,
+    w_gate_up: Optional[Tensor],
+    w_down: Optional[Tensor],
     w_shared_gate: Tensor,
     w_shared_up: Tensor,
     w_shared_down: Tensor,
@@ -1162,11 +1173,15 @@ def moe_op(
     lora: Optional[Mapping[str, LoRAFactors]] = None,
     lora_kernel: Optional[LoRAKernel] = None,
     max_lora_rank: int = 0,
+    frozen_experts: Optional[FrozenExperts] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """MoE block on vLLM's BF16 TRT-LLM expert kernel with the fixed-order finalize.
 
     ``lora`` holds per-request adapters on the shared expert: ``shared_gate_up`` (slices gate, up) and
     ``shared_down``. vLLM has no LoRA path for the routed experts on this kernel.
+
+    ``frozen_experts`` replaces ``w_gate_up`` and ``w_down`` (pass None for both) when the expert weights get no
+    gradient: the kernel takes the converted weights as given, and the reference asks for the plain ones.
 
     Returns ``(routed, shared, shared_gate)``. vLLM merges them inside the next gated-residual write; pass the
     triple to ``hc_combine_and_mix_op`` or ``hc_combine_op``.
@@ -1182,14 +1197,21 @@ def moe_op(
         activation_to_flashinfer_int,
     )
 
-    num_experts, intermediate_size = w_down.shape[0], w_down.shape[-1]
+    if frozen_experts is None:
+        num_experts, intermediate_size = w_down.shape[0], w_down.shape[-1]
+        expert_inputs = (w_gate_up, w_down)
+    else:
+        down_block = frozen_experts.block_layout[1]
+        num_experts, intermediate_size = down_block.shape[0], down_block.shape[1] * down_block.shape[3]
+        expert_inputs = ()
     activation = activation_to_flashinfer_int(MoEActivation.SILU)
     plan = _LoRAPlan(lora, lora_kernel, max_lora_rank)
     # The experts the kernel routed each token to. The reference routes to the same ones: its own top-k can
     # differ at the cutoff, because it computes the router logits with another GEMM and breaks ties its own way.
     selected_experts = []
 
-    def kernel(inp, wr, w13, w2, wsg, wsu, wsd, wseg, *factors):
+    def kernel(inp, wr, *rest):
+        wsg, wsu, wsd, wseg, *factors = rest[len(expert_inputs) :]
         adapters = plan.unpack(factors)
         selected = torch.full((inp.shape[0], top_k), -1, dtype=torch.int16, device=inp.device)
         selected_experts[:] = [selected]
@@ -1200,8 +1222,8 @@ def moe_op(
         shared_gate = _vllm_linear(inp, wseg)
 
         # The engine converts the expert weights to FlashInfer's block layout in place at load. The trainer's
-        # weights can change, so it builds a converted copy on every call.
-        w13_block, w2_block = _moe_block_layout(w13, w2)
+        # weights can change, so it builds a converted copy on every call, unless the caller holds one.
+        w13_block, w2_block = frozen_experts.block_layout if frozen_experts else moe_block_layout(*rest[:2])
         unfinalized = convert_flashinfer_moe_output(
             flashinfer.fused_moe.trtllm_bf16_moe(
                 routing_logits=_vllm_linear(inp, wr),
@@ -1232,7 +1254,9 @@ def moe_op(
         )
         return routed, shared, shared_gate
 
-    def reference(inp, wr, w13, w2, wsg, wsu, wsd, wseg, *factors):
+    def reference(inp, wr, *rest):
+        w13, w2 = frozen_experts.plain() if frozen_experts else rest[:2]
+        wsg, wsu, wsd, wseg, *factors = rest[len(expert_inputs) :]
         return moe_reference(
             inp,
             wr,
@@ -1253,8 +1277,7 @@ def moe_op(
         (
             x,
             w_router,
-            w_gate_up,
-            w_down,
+            *expert_inputs,
             w_shared_gate,
             w_shared_up,
             w_shared_down,
