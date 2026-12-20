@@ -40,7 +40,7 @@ def _weights():
     ]
 
 
-def _worker(rank, world, init_file, frozen):
+def _worker(rank, world, init_file, frozen, engine_ep=1):
     import torch.distributed as dist
 
     from skyrl.backends.skyrl_train.kernels.bit_exact import qwen4_ops as ops
@@ -62,7 +62,7 @@ def _worker(rank, world, init_file, frozen):
     # One GPU, all experts, all tokens.
     full_w = [w.requires_grad_(not (frozen and i in (1, 2))) for i, w in enumerate(_weights())]
     x_full = x_all.clone().requires_grad_()
-    out_full = torch.cat(ops.moe_op(x_full, *full_w, top_k=TOP_K), dim=-1)
+    out_full = torch.cat(ops.moe_op(x_full, *full_w, top_k=TOP_K, engine_ep_size=engine_ep), dim=-1)
     out_full.float().backward(grad_all.float())
 
     # EP: this rank's tokens and experts.
@@ -76,7 +76,9 @@ def _worker(rank, world, init_file, frozen):
     else:
         args = ep_w
     x = x_all[start : start + count].clone().requires_grad_()
-    out = torch.cat(ops.moe_op(x, *args, top_k=TOP_K, ep_group=dist.group.WORLD, **kwargs), dim=-1)
+    out = torch.cat(
+        ops.moe_op(x, *args, top_k=TOP_K, ep_group=dist.group.WORLD, engine_ep_size=engine_ep, **kwargs), dim=-1
+    )
     out.float().backward(grad_all[start : start + count].float())
 
     assert torch.equal(out, out_full[start : start + count]), (rank, (out != out_full[start : start + count]).sum())
@@ -109,3 +111,97 @@ def test_expert_parallel_matches_one_gpu(world, frozen, tmp_path):
     if torch.cuda.device_count() < world:
         pytest.skip(f"needs {world} GPUs")
     mp.spawn(_worker, args=(world, str(tmp_path / "init"), frozen), nprocs=world)
+
+
+@pytest.mark.parametrize("world, engine_ep", [(2, 8), (4, 2), (8, 8)])
+def test_expert_parallel_trainer_reproduces_an_expert_parallel_engine(world, engine_ep, tmp_path):
+    """Trainer EP and engine EP are independent: any trainer EP gives the one-GPU result of the engine's EP."""
+    import torch.multiprocessing as mp
+
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"needs {world} GPUs")
+    mp.spawn(_worker, args=(world, str(tmp_path / "init"), False, engine_ep), nprocs=world)
+
+
+def _engine_ep_routed(x, weights, engine_ep):
+    """The routed MoE output of a vLLM engine at expert parallel ``engine_ep``, on one GPU: every engine rank runs
+    the kernel on all tokens with its own experts and finalizes its pairs, and vLLM's fixed-order kernel adds the
+    rank partials in ascending rank order (the batch-invariant reduce-scatter's sum)."""
+    import flashinfer
+    import triton
+    from vllm.model_executor.determinism.batch_invariant import _fixed_order_sum_kernel
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
+        bi_trtllm_moe_finalize,
+        convert_flashinfer_moe_output,
+    )
+    from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+        activation_to_flashinfer_int,
+    )
+
+    from skyrl.backends.skyrl_train.kernels.bit_exact import qwen4_ops as ops
+
+    w_router, w13, w2 = weights[:3]
+    per_rank = EXPERTS // engine_ep
+    logits = ops._vllm_linear(x, w_router)
+    partials = []
+    for rank in range(engine_ep):
+        local = slice(rank * per_rank, (rank + 1) * per_rank)
+        w13_block, w2_block = ops.moe_block_layout(w13[local], w2[local])
+        out = convert_flashinfer_moe_output(
+            flashinfer.fused_moe.trtllm_bf16_moe(
+                routing_logits=logits,
+                routing_bias=None,
+                hidden_states=x,
+                gemm1_weights=w13_block,
+                gemm2_weights=w2_block,
+                num_experts=EXPERTS,
+                top_k=TOP_K,
+                n_group=None,
+                topk_group=None,
+                intermediate_size=MOE_DIM,
+                local_expert_offset=rank * per_rank,
+                local_num_experts=per_rank,
+                routed_scaling_factor=None,
+                routing_method_type=RoutingMethodType.Renormalize,
+                activation_type=activation_to_flashinfer_int(MoEActivation.SILU),
+                tune_max_num_tokens=16384,
+                do_finalize=False,
+            ),
+            do_finalize=False,
+            num_tokens=x.shape[0],
+            top_k=TOP_K,
+        )
+        partials.append(
+            bi_trtllm_moe_finalize(out.gemm2_permuted, out.expert_weights, out.expanded_idx_to_permuted_idx)
+        )
+    gathered = torch.stack(partials).reshape(engine_ep, -1).contiguous()
+    routed = torch.empty_like(partials[0])
+    numel = routed.numel()
+    _fixed_order_sum_kernel[(triton.cdiv(numel, 1024),)](
+        gathered, routed, numel, numel, WORLD_SIZE=engine_ep, BLOCK_SIZE=1024, LARGE=False
+    )
+    return routed
+
+
+@pytest.mark.parametrize("engine_ep", [2, 4, 8])
+def test_moe_op_reproduces_an_expert_parallel_engine(engine_ep):
+    from skyrl.backends.skyrl_train.kernels.bit_exact import qwen4_ops as ops
+    from skyrl.backends.skyrl_train.kernels.bit_exact.vllm_kernels import (
+        init_vllm_batch_invariance,
+    )
+
+    init_vllm_batch_invariance()
+    weights = _weights()
+    x = _randn(1100, C, seed=0)
+    want = _engine_ep_routed(x, weights, engine_ep)
+    routed, _, _ = ops.moe_op(x, *weights, top_k=TOP_K, engine_ep_size=engine_ep)
+    assert torch.equal(routed, want), int((routed != want).sum())
+    # The engine's result does depend on its EP size, so the setting matters.
+    one, _, _ = ops.moe_op(x, *weights, top_k=TOP_K)
+    assert not torch.equal(one, want)
+    # Rows do not depend on the batch.
+    for m in (1, 33, 512):
+        part, _, _ = ops.moe_op(x[200 : 200 + m], *weights, top_k=TOP_K, engine_ep_size=engine_ep)
+        assert torch.equal(part, routed[200 : 200 + m]), m

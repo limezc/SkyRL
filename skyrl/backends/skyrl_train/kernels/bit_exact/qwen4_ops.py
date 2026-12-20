@@ -1254,6 +1254,33 @@ def _routed_reference_ep(
     return expert_parallel.ReduceScatterV.apply(partial, counts, group).to(x.dtype)
 
 
+def _engine_finalize(
+    rows: Tensor, weights: Tensor, slots: Tensor, experts: Tensor, num_experts: int, engine_ep_size: int
+) -> Tensor:
+    """The routed output of an engine at expert parallel size ``engine_ep_size``.
+
+    Args:
+        rows: Expert output rows; ``slots[t, k]`` is the row of pair ``(t, k)``.
+        weights: ``[T, top_k]`` routing weights.
+        experts: ``[T, top_k]`` global expert ids.
+    """
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
+        bi_trtllm_moe_finalize,
+    )
+
+    if engine_ep_size == 1:
+        return bi_trtllm_moe_finalize(rows, weights, slots)
+    if num_experts % engine_ep_size:
+        raise ValueError(f"{num_experts} experts do not split over engine EP = {engine_ep_size}")
+    owner = experts.long() // (num_experts // engine_ep_size)
+    total = None
+    for rank in range(engine_ep_size):
+        # This engine rank's partial: its own pairs, finalized and rounded as the rank does it.
+        part = bi_trtllm_moe_finalize(rows, weights, torch.where(owner == rank, slots, -1).to(slots.dtype)).float()
+        total = part if total is None else total + part
+    return total.to(rows.dtype)
+
+
 class FrozenExperts(NamedTuple):
     """Expert weights that get no gradient, for ``moe_op``.
 
@@ -1315,6 +1342,7 @@ def moe_op(
     max_lora_rank: int = 0,
     frozen_experts: Optional[FrozenExperts] = None,
     ep_group=None,
+    engine_ep_size: int = 1,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """MoE block on vLLM's BF16 TRT-LLM expert kernel with the fixed-order finalize.
 
@@ -1328,6 +1356,11 @@ def moe_op(
     experts ``[r * E_local, (r + 1) * E_local)``. See ``expert_parallel.py`` for how the ranks share the work.
     All ranks of the group must call this op together.
 
+    ``engine_ep_size``: the expert parallel size of the rollout engine, which changes its bits. An engine at EP
+    ``n`` gives each of its ranks the experts of one group of ``E / n``. Each rank sums its own pairs of a token
+    in the fixed finalize order and rounds to BF16, and the reduce-scatter adds the rank partials in ascending
+    rank order in FP32. The trainer reproduces that sum on each token's home rank, for any trainer EP size.
+
     Returns ``(routed, shared, shared_gate)``. vLLM merges them inside the next gated-residual write; pass the
     triple to ``hc_combine_and_mix_op`` or ``hc_combine_op``.
     """
@@ -1335,7 +1368,6 @@ def moe_op(
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
     from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
-        bi_trtllm_moe_finalize,
         convert_flashinfer_moe_output,
     )
     from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
@@ -1400,8 +1432,13 @@ def moe_op(
             top_k=top_k,
         )
         if ep_size == 1:
-            routed = bi_trtllm_moe_finalize(
-                unfinalized.gemm2_permuted, unfinalized.expert_weights, unfinalized.expanded_idx_to_permuted_idx
+            routed = _engine_finalize(
+                unfinalized.gemm2_permuted,
+                unfinalized.expert_weights,
+                unfinalized.expanded_idx_to_permuted_idx,
+                selected,
+                num_experts,
+                engine_ep_size,
             )
             return routed, shared, shared_gate
         # This rank's rows of the pairs that its experts serve, in (token, k) order, go to the tokens' home ranks.
@@ -1413,7 +1450,14 @@ def moe_op(
         )
         start, count = sum(ep_counts[:ep_rank]), ep_counts[ep_rank]
         slots = torch.arange(count * top_k, dtype=torch.int32, device=inp.device).view(count, top_k)
-        routed = bi_trtllm_moe_finalize(home_rows, unfinalized.expert_weights[start : start + count], slots)
+        routed = _engine_finalize(
+            home_rows,
+            unfinalized.expert_weights[start : start + count],
+            slots,
+            selected[start : start + count],
+            num_experts,
+            engine_ep_size,
+        )
         return routed, shared, shared_gate
 
     def reference(inp, wr, *rest):

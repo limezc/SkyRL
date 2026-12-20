@@ -616,6 +616,15 @@ def _validate_qwen4_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:
             f"{name} needs generator.inference_engine.engine_init_kwargs.kv_cache_dtype=nvfp4 and "
             f"engine_init_kwargs.attention_config.indexer_kv_dtype=fp8, got {kv_dtype!r} and {indexer_dtype!r}"
         )
+    # The engines' attention must run unsplit, and the trainer must know their expert parallel size: an engine at
+    # EP n sums its MoE output from n per-rank partials.
+    engine = cfg.generator.inference_engine
+    if engine.tensor_parallel_size != 1 or engine.pipeline_parallel_size != 1:
+        raise ValueError(
+            f"{name} needs generator.inference_engine.tensor_parallel_size=1 and pipeline_parallel_size=1 "
+            "(use data_parallel_size and expert_parallel_size to spread an engine over GPUs)"
+        )
+    mc.transformer_config_kwargs["qwen4_bit_exact_engine_ep_size"] = int(engine.expert_parallel_size)
     # The bit-exact layers follow the sync mode: merged weights for a merged sync, vLLM's per-request LoRA path
     # (with the engines' max_lora_rank) for an adapter-only sync.
     lora_cfg = cfg.trainer.policy.model.lora

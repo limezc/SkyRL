@@ -4,6 +4,12 @@
 `VLLM_BATCH_INVARIANT=1`: a token's logprob does not depend on the batch, on prefill vs decode, or on
 chunking. SkyRL does not apply the patch yet.
 
+An engine may spread over GPUs with data and expert parallel (`data_parallel_size`, `expert_parallel_size`), not
+with tensor or pipeline parallel. Under `VLLM_BATCH_INVARIANT=1` the patch makes the expert-parallel combine (the
+`allgather_reducescatter` backend) add each token's per-rank partial MoE outputs in ascending rank order in FP32. The
+engine's bits then depend on its expert parallel size, and the trainer reproduces them for that size
+(`qwen4_bit_exact_engine_ep_size`, copied from `generator.inference_engine.expert_parallel_size`).
+
 Bit-exactness needs the NVFP4 KV cache and the FP8 indexer cache (`--kv-cache-dtype nvfp4
 --attention-config.indexer_kv_dtype fp8`). With a BF16 KV cache, `qwen4_exp/nvidia/qsa.py` attends with a Triton kernel
 for decode and FlashInfer for prefill, and the two differ. Stock v0.36.0rc0 refuses `VLLM_BATCH_INVARIANT=1` for Qwen4

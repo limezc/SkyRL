@@ -465,6 +465,17 @@ def test_config_check_requires_the_nvfp4_kv_cache_and_the_bit_exact_lm_head(monk
     kwargs = cfg.trainer.policy.megatron_config.transformer_config_kwargs
     assert kwargs["qwen4_bit_exact_merge_lora"] is False and kwargs["qwen4_bit_exact_max_lora_rank"] == 16
 
+    # Engines spread over GPUs by data and expert parallel; the trainer learns the engine EP size.
+    cfg = _bit_exact_cfg()
+    cfg.generator.inference_engine.data_parallel_size = 8
+    cfg.generator.inference_engine.expert_parallel_size = 8
+    _validate_qwen4_bit_exact_cfg(cfg)
+    assert cfg.trainer.policy.megatron_config.transformer_config_kwargs["qwen4_bit_exact_engine_ep_size"] == 8
+    cfg = _bit_exact_cfg()
+    cfg.generator.inference_engine.tensor_parallel_size = 2
+    with pytest.raises(ValueError, match="tensor_parallel_size=1"):
+        _validate_qwen4_bit_exact_cfg(cfg)
+
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT=1"):
         _validate_qwen4_bit_exact_cfg(_bit_exact_cfg())

@@ -467,11 +467,13 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
         residual, attn_out, injection, *hc_weights(layer.mlp_hyper_connection), hc_count=n, eps=eps
     )
     frozen = frozen_experts(layer.mlp, config)
+    engine_ep = getattr(config, "qwen4_bit_exact_engine_ep_size", 1)
     routed, shared, shared_gate = ops.moe_op(
         mlp_in,
         *moe_weights(layer.mlp, config, merge, stack_experts=frozen is None),
         **(dict(frozen_experts=frozen) if frozen is not None else {}),
         **(dict(ep_group=expert_parallel_group()) if config.expert_model_parallel_size > 1 else {}),
+        **(dict(engine_ep_size=engine_ep) if engine_ep > 1 else {}),
         top_k=config.moe_router_topk,
         **adapters(lambda: moe_lora(layer.mlp)),
     )

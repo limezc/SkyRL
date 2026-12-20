@@ -60,6 +60,9 @@ class Qwen4ExpModelProvider(GPTModelProvider):
     # LoRA path (adapter-only sync). The config check copies ``lora_config.merge_lora`` and the engines'
     # ``max_lora_rank`` here.
     qwen4_bit_exact_merge_lora: bool = True
+    # Expert parallel size of the rollout engines: their MoE output sums per-rank partials (see ``moe_op``).
+    # The config check copies ``generator.inference_engine.expert_parallel_size`` here.
+    qwen4_bit_exact_engine_ep_size: int = 1
     qwen4_bit_exact_max_lora_rank: int = 0
     # Rows of the RoPE table of the bit-exact forward: the longest sequence it can run.
     qwen4_bit_exact_max_positions: int = 262144
