@@ -175,7 +175,22 @@ class _MtpPolicyWorker(MtpExportPolicyWorker):
         pytest.param(
             "sharded_rdt", False, 1, 1, 2, 1, None, False, 2, False, id="sharded_rdt_infer_tp1_trainer_pp2_2engines"
         ),
-        pytest.param("sharded_rdt", False, 1, 1, 2, 1, None, False, 2, True, id="sharded_rdt_mtp_trainer_pp2_2engines"),
+        # H100 only: on a 22 GiB L4, the 14.6 GiB MiMo-7B leaves too little memory for vLLM 0.35's KV cache plus the
+        # 1.16 GiB the engine allocates to apply the synced weights.
+        pytest.param(
+            "sharded_rdt",
+            False,
+            1,
+            1,
+            2,
+            1,
+            None,
+            False,
+            2,
+            True,
+            id="sharded_rdt_mtp_trainer_pp2_2engines",
+            marks=pytest.mark.h100,
+        ),
     ],
 )
 @pytest.mark.asyncio
@@ -216,12 +231,7 @@ async def test_megatron_policy_weight_sync(
             cfg.trainer.mtp.enabled = True
             cfg.trainer.policy.megatron_config.mtp_num_layers = None  # zeroed by the first validate_cfg
             cfg.trainer.policy.inference_only_init = True  # no optimizer, so the 7B fits the CI GPUs
-            # Each engine has its own 22 GiB L4 next to the 14.6 GiB model. A fixed 1 GiB KV cache (about 3,500
-            # tokens; max_model_len 2048 needs 0.29 GiB) turns off vLLM 0.35's extensible KV cache. That cache grows
-            # to fill gpu_memory_utilization and caps the engine's torch memory there, so generation after the weight
-            # sync ran out of memory once the pytest process held a CUDA context on the same GPU.
             cfg.generator.inference_engine.engine_init_kwargs = {
-                "kv_cache_memory_bytes": 1 << 30,
                 "max_model_len": 2048,
                 "worker_extension_cls": f"{MtpFingerprintWorker.__module__}.MtpFingerprintWorker",
             }

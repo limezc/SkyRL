@@ -449,6 +449,9 @@ def ray_init_for_tests():
     env_vars["NVTE_FUSED_ATTN"] = "0"
     if "LD_LIBRARY_PATH" in os.environ:
         env_vars["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+    # The sharded_rdt workaround for libfabric < 2.6.0amzn1.0 (issue 2850), as prepare_runtime_environment forwards it.
+    if os.environ.get("FI_EFA_ENABLE_SHM_TRANSFER"):
+        env_vars["FI_EFA_ENABLE_SHM_TRANSFER"] = os.environ["FI_EFA_ENABLE_SHM_TRANSFER"]
     ray.init(runtime_env={"env_vars": env_vars})
 
 
