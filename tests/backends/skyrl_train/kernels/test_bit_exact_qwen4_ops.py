@@ -254,6 +254,47 @@ def test_sparse_attention_over_all_visible_blocks_equals_dense_attention(compres
     torch.testing.assert_close(sparse, dense, rtol=1e-4, atol=1e-5)
 
 
+def _sparse_attention_gather_oracle(q, k, v, selected, compress_ratio):
+    """One sequence: each query attends over the gathered tokens of its selected blocks and its open block."""
+    heads, kv_heads, d = q.shape[1], k.shape[1], q.shape[2]
+    out = []
+    for p in range(q.shape[0]):
+        tokens = [b * compress_ratio + i for b in selected[p].tolist() if b >= 0 for i in range(compress_ratio)]
+        if (p + 1) % compress_ratio:
+            tokens += list(range(p - p % compress_ratio, p + 1))
+        tokens = torch.tensor([t for t in tokens if t <= p])
+        kk = k[tokens].repeat_interleave(heads // kv_heads, dim=1)
+        vv = v[tokens].repeat_interleave(heads // kv_heads, dim=1)
+        w = torch.softmax(torch.einsum("hd,mhd->hm", q[p], kk) * d**-0.5, dim=-1)
+        out.append(torch.einsum("hm,mhd->hd", w, vv))
+    return torch.stack(out)
+
+
+@pytest.mark.parametrize("query_chunk", [5, 512])
+def test_sparse_attention_matches_a_per_query_gather(query_chunk):
+    torch.manual_seed(0)
+    compress_ratio, n, width = 4, 37, 3
+    q = torch.randn(n, 4, 8, requires_grad=True)
+    k = torch.randn(n, 2, 8, requires_grad=True)
+    v = torch.randn(n, 2, 8, requires_grad=True)
+    # Distinct visible blocks per query, some entries unused (-1).
+    selected = torch.full((n, width), -1, dtype=torch.int32)
+    for p in range(n):
+        visible = (p + 1) // compress_ratio
+        picks = torch.randperm(visible)[: min(width, visible)] if visible else torch.tensor([], dtype=torch.long)
+        selected[p, : len(picks)] = picks.int()
+    cu_seqlens = torch.tensor([0, n])
+    grad = torch.randn(n, 4, 8)
+
+    got = ops.sparse_attention_reference(
+        q, k, v, selected, cu_seqlens, compress_ratio, indexer_budget=0, query_chunk=query_chunk
+    )
+    want = _sparse_attention_gather_oracle(q, k, v, selected, compress_ratio)
+    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
+    for a, b in zip(torch.autograd.grad(got, (q, k, v), grad), torch.autograd.grad(want, (q, k, v), grad)):
+        torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-5)
+
+
 def test_sparse_attention_reads_only_selected_blocks_and_the_open_block():
     torch.manual_seed(0)
     compress_ratio, n = 4, 22

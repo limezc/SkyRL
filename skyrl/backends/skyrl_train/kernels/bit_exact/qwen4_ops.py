@@ -752,7 +752,7 @@ def sparse_attention_reference(
     cu_seqlens: Tensor,
     compress_ratio: int,
     indexer_budget: int,
-    query_chunk: int = 32,
+    query_chunk: int = 512,
 ) -> Tensor:
     """Causal grouped-query attention over each query's selected key blocks plus its open block.
 
@@ -762,22 +762,10 @@ def sparse_attention_reference(
             ``-1`` for unused entries. Not read for sequences of at most ``indexer_budget`` tokens, which
             attend densely.
     """
-    from torch.utils.checkpoint import checkpoint
-
     t, heads, d = q.shape
     kv_heads = k.shape[1]
     scale = d**-0.5
-    block = torch.arange(compress_ratio, device=q.device)
-    tail = torch.arange(compress_ratio - 1, device=q.device)
     bounds = cu_seqlens.tolist()
-
-    def attend(q_c, k_seq, v_seq, tokens, mask):
-        n = q_c.shape[0]
-        scores = torch.einsum(
-            "qkgd,qmkd->qkgm", q_c.view(n, kv_heads, heads // kv_heads, d).float(), k_seq[tokens].float()
-        )
-        weights = torch.softmax((scores * scale).masked_fill(~mask[:, None, None, :], float("-inf")), dim=-1)
-        return torch.einsum("qkgm,qmkd->qkgd", weights, v_seq[tokens].float()).reshape(n, heads, d).to(q_c.dtype)
 
     outs = []
     for start, end in zip(bounds[:-1], bounds[1:]):
@@ -797,24 +785,32 @@ def sparse_attention_reference(
                 )
             outs.append(dense[0].transpose(0, 1))
             continue
+        # Masked attention over the keys up to the chunk end. The mask allows exactly the tokens the kernel
+        # reads: the selected blocks and the query's own incomplete block, up to the query.
+        groups = heads // kv_heads
         for c0 in range(0, length, query_chunk):
             c1 = min(c0 + query_chunk, length)
             pos = torch.arange(c0, c1, device=q.device)
+            keys = torch.arange(c1, device=q.device)
+            num_blocks = (c1 + compress_ratio - 1) // compress_ratio
             blocks = selected_blocks[start + c0 : start + c1].long()
-            block_tokens = (blocks.clamp(min=0)[..., None] * compress_ratio + block).flatten(1)
-            block_mask = (blocks >= 0)[..., None].expand(-1, -1, compress_ratio).flatten(1)
-            # The query's own block is not selectable until it is complete: its tokens up to the query are added.
-            tail_start = (pos // compress_ratio) * compress_ratio
-            tail_tokens = tail_start[:, None] + tail
-            tail_mask = (tail_tokens <= pos[:, None]) & (((pos + 1) % compress_ratio) != 0)[:, None]
-            tokens = torch.cat([block_tokens, tail_tokens], dim=-1)
-            mask = torch.cat([block_mask, tail_mask], dim=-1) & (tokens <= pos[:, None])
-            tokens = tokens.clamp(max=length - 1)  # masked entries may point past the sequence
-            q_c = q_s[c0:c1]
-            if torch.is_grad_enabled() and (q_c.requires_grad or k_s.requires_grad or v_s.requires_grad):
-                outs.append(checkpoint(attend, q_c, k_s, v_s, tokens, mask, use_reentrant=False))
-            else:
-                outs.append(attend(q_c, k_s, v_s, tokens, mask))
+            # Unused entries (-1) mark the extra column ``num_blocks``, which is dropped.
+            allowed = torch.zeros((c1 - c0, num_blocks + 1), dtype=torch.bool, device=q.device)
+            allowed.scatter_(1, torch.where(blocks >= 0, blocks, num_blocks).clamp(max=num_blocks), True)
+            mask = allowed[:, :num_blocks].repeat_interleave(compress_ratio, dim=1)[:, :c1]
+            own_block = (keys[None, :] // compress_ratio == (pos // compress_ratio)[:, None]) & (
+                (pos + 1) % compress_ratio != 0
+            )[:, None]
+            mask = (mask | own_block) & (keys[None, :] <= pos[:, None])
+            with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+                part = F.scaled_dot_product_attention(
+                    q_s[c0:c1].transpose(0, 1)[None],
+                    k_s[:c1].repeat_interleave(groups, dim=1).transpose(0, 1)[None],
+                    v_s[:c1].repeat_interleave(groups, dim=1).transpose(0, 1)[None],
+                    attn_mask=mask[None, None],
+                    scale=scale,
+                )
+            outs.append(part[0].transpose(0, 1))
     return torch.cat(outs, dim=0)
 
 
