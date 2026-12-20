@@ -63,6 +63,9 @@ class Qwen4ExpModelProvider(GPTModelProvider):
     # Expert parallel size of the rollout engines: their MoE output sums per-rank partials (see ``moe_op``).
     # The config check copies ``generator.inference_engine.expert_parallel_size`` here.
     qwen4_bit_exact_engine_ep_size: int = 1
+    # True when the engines run data or expert parallel > 1: vLLM then adds the shared expert to the routed output
+    # inside the MoE block. Copied by the config check.
+    qwen4_bit_exact_engine_merges_shared: bool = False
     qwen4_bit_exact_max_lora_rank: int = 0
     # Rows of the RoPE table of the bit-exact forward: the longest sequence it can run.
     qwen4_bit_exact_max_positions: int = 262144

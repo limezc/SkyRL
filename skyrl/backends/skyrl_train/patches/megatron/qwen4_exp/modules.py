@@ -119,6 +119,7 @@ class Qwen4ExpFinalMixer(Qwen4ExpGatedResidual):
     def __init__(self, config: TransformerConfig, hidden_size: int = None, eps: float = None, **kwargs):
         super().__init__(config, use_combine=False)
         self.bit_exact = bool(getattr(config, "qwen4_bit_exact", False))
+        self.engine_merges_shared = bool(getattr(config, "qwen4_bit_exact_engine_merges_shared", False))
 
     def forward(self, x: Tensor):
         if self.bit_exact:

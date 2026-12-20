@@ -1254,6 +1254,14 @@ def _routed_reference_ep(
     return expert_parallel.ReduceScatterV.apply(partial, counts, group).to(x.dtype)
 
 
+def _engine_block_output(routed: Tensor, shared: Tensor, shared_gate: Tensor, merge: bool):
+    """The triple, or vLLM's in-block shared add: ``shared_out = F.sigmoid(gate) * shared`` then
+    ``shared_out + routed``, each op rounded to BF16 (``Qwen3MoeMLP.forward`` and the MoE runner)."""
+    if not merge:
+        return routed, shared, shared_gate
+    return torch.sigmoid(shared_gate) * shared + routed
+
+
 def _engine_finalize(
     rows: Tensor, weights: Tensor, slots: Tensor, experts: Tensor, num_experts: int, engine_ep_size: int
 ) -> Tensor:
@@ -1343,7 +1351,8 @@ def moe_op(
     frozen_experts: Optional[FrozenExperts] = None,
     ep_group=None,
     engine_ep_size: int = 1,
-) -> Tuple[Tensor, Tensor, Tensor]:
+    merge_shared: bool = False,
+):
     """MoE block on vLLM's BF16 TRT-LLM expert kernel with the fixed-order finalize.
 
     ``lora`` holds per-request adapters on the shared expert: ``shared_gate_up`` (slices gate, up) and
@@ -1363,6 +1372,10 @@ def moe_op(
 
     Returns ``(routed, shared, shared_gate)``. vLLM merges them inside the next gated-residual write; pass the
     triple to ``hc_combine_and_mix_op`` or ``hc_combine_op``.
+
+    ``merge_shared``: return one ``[T, C]`` tensor, ``sigmoid(shared_gate) * shared + routed`` in BF16 steps, as an
+    engine with data or expert parallel > 1 computes it inside its MoE block. Pass it to the gated-residual ops as a
+    plain block output.
     """
     import flashinfer
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -1440,7 +1453,7 @@ def moe_op(
                 num_experts,
                 engine_ep_size,
             )
-            return routed, shared, shared_gate
+            return _engine_block_output(routed, shared, shared_gate, merge_shared)
         # This rank's rows of the pairs that its experts serve, in (token, k) order, go to the tokens' home ranks.
         # The home rank sums the rows of its tokens in the engine's order.
         mine = (selected.long() // local_experts == ep_rank).flatten()
@@ -1458,12 +1471,12 @@ def moe_op(
             num_experts,
             engine_ep_size,
         )
-        return routed, shared, shared_gate
+        return _engine_block_output(routed, shared, shared_gate, merge_shared)
 
     def reference(inp, wr, *rest):
         w13, w2 = frozen_experts.plain() if frozen_experts else rest[:2]
         wsg, wsu, wsd, wseg, *factors = rest[len(expert_inputs) :]
-        return moe_reference(
+        out = moe_reference(
             inp,
             wr,
             w13,
@@ -1478,6 +1491,7 @@ def moe_op(
             ep_group=ep_group,
             ep_counts=ep_counts,
         )
+        return _moe_block_output_reference(out) if merge_shared else out
 
     return kernel_forward_reference_backward(
         kernel,

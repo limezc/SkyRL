@@ -198,6 +198,10 @@ def test_moe_op_reproduces_an_expert_parallel_engine(engine_ep):
     want = _engine_ep_routed(x, weights, engine_ep)
     routed, _, _ = ops.moe_op(x, *weights, top_k=TOP_K, engine_ep_size=engine_ep)
     assert torch.equal(routed, want), int((routed != want).sum())
+    # A DP / EP engine adds the gated shared expert inside its MoE block, in BF16 steps.
+    merged = ops.moe_op(x, *weights, top_k=TOP_K, engine_ep_size=engine_ep, merge_shared=True)
+    _, shared, gate = ops.moe_op(x, *weights, top_k=TOP_K, engine_ep_size=engine_ep)
+    assert torch.equal(merged, torch.nn.functional.sigmoid(gate) * shared + want)
     # The engine's result does depend on its EP size, so the setting matters.
     one, _, _ = ops.moe_op(x, *weights, top_k=TOP_K)
     assert not torch.equal(one, want)

@@ -358,6 +358,16 @@ def rope_table(config, device) -> Tensor:
 # ------------------------------------------------------------------------------------------------
 
 
+def _engine_merges_shared(config) -> bool:
+    """An engine with data or expert parallel > 1 adds the shared expert to the routed output in its MoE block."""
+    return bool(getattr(config, "qwen4_bit_exact_engine_merges_shared", False))
+
+
+def _engine_block(pending, merged: bool):
+    """The MoE block output of the previous layer as the engine passes it to the next gated-residual write."""
+    return pending[0] if merged else pending
+
+
 def expert_parallel_group():
     from megatron.core import parallel_state
 
@@ -374,6 +384,7 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
         residual, pending, injection = embedding.repeat(1, n), None, None
     else:
         residual, pending, injection = unpack_carry(hidden_states, c, n)
+        pending = _engine_block(pending, _engine_merges_shared(config))
     layout = getattr(layer, "cp_layout", None)
     if layout is not None and layout.size == 1:
         layout = None
@@ -468,22 +479,28 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
     )
     frozen = frozen_experts(layer.mlp, config)
     engine_ep = getattr(config, "qwen4_bit_exact_engine_ep_size", 1)
-    routed, shared, shared_gate = ops.moe_op(
+    merge_shared = _engine_merges_shared(config)
+    moe_out = ops.moe_op(
         mlp_in,
         *moe_weights(layer.mlp, config, merge, stack_experts=frozen is None),
         **(dict(frozen_experts=frozen) if frozen is not None else {}),
         **(dict(ep_group=expert_parallel_group()) if config.expert_model_parallel_size > 1 else {}),
         **(dict(engine_ep_size=engine_ep) if engine_ep > 1 else {}),
+        **(dict(merge_shared=True) if merge_shared else {}),
         top_k=config.moe_router_topk,
         **adapters(lambda: moe_lora(layer.mlp)),
     )
-    return pack_carry(residual, routed, shared, shared_gate, injection)
+    if merge_shared:
+        # The merged output rides in the routed slot of the carry; the next layer reads that slot alone.
+        moe_out = (moe_out, torch.zeros_like(moe_out), moe_out.new_zeros(moe_out.shape[0], 1))
+    return pack_carry(residual, *moe_out, injection)
 
 
 def final_mixer_forward(mixer, hidden_states: Tensor) -> Tensor:
     """Bit-exact ``Qwen4ExpFinalMixer.forward``: writes the last MoE output and contracts the streams."""
     c, n = mixer.hidden_size, mixer.hc_count
     residual, pending, injection = unpack_carry(hidden_states, c, n)
+    pending = _engine_block(pending, getattr(mixer, "engine_merges_shared", False))
     _, mixed, _ = ops.hc_combine_and_mix_op(
         residual, pending, injection, *hc_weights(mixer), hc_count=n, eps=mixer.hc_norm.eps
     )

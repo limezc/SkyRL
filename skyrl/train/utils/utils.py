@@ -625,6 +625,9 @@ def _validate_qwen4_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:
             "(use data_parallel_size and expert_parallel_size to spread an engine over GPUs)"
         )
     mc.transformer_config_kwargs["qwen4_bit_exact_engine_ep_size"] = int(engine.expert_parallel_size)
+    mc.transformer_config_kwargs["qwen4_bit_exact_engine_merges_shared"] = (
+        engine.data_parallel_size > 1 or engine.expert_parallel_size > 1
+    )
     # The bit-exact layers follow the sync mode: merged weights for a merged sync, vLLM's per-request LoRA path
     # (with the engines' max_lora_rank) for an adapter-only sync.
     lora_cfg = cfg.trainer.policy.model.lora

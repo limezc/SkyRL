@@ -471,6 +471,10 @@ def test_config_check_requires_the_nvfp4_kv_cache_and_the_bit_exact_lm_head(monk
     cfg.generator.inference_engine.expert_parallel_size = 8
     _validate_qwen4_bit_exact_cfg(cfg)
     assert cfg.trainer.policy.megatron_config.transformer_config_kwargs["qwen4_bit_exact_engine_ep_size"] == 8
+    assert cfg.trainer.policy.megatron_config.transformer_config_kwargs["qwen4_bit_exact_engine_merges_shared"]
+    single = _bit_exact_cfg()
+    _validate_qwen4_bit_exact_cfg(single)
+    assert not single.trainer.policy.megatron_config.transformer_config_kwargs["qwen4_bit_exact_engine_merges_shared"]
     cfg = _bit_exact_cfg()
     cfg.generator.inference_engine.tensor_parallel_size = 2
     with pytest.raises(ValueError, match="tensor_parallel_size=1"):
