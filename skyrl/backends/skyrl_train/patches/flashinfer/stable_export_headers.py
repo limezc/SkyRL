@@ -26,7 +26,7 @@ first import, before ``fused_moe.py`` binds ``ensure_symlink`` with ``from .cubi
 signature logs a warning and leaves FlashInfer alone.
 
 TEMPORARY: delete this module, its call in ``skyrl.backends.skyrl_train`` and its entry point once FlashInfer
-links a path that outlives the calling process (upstream issue: <link>).
+links a path that outlives the calling process (upstream issue: https://github.com/flashinfer-ai/flashinfer/issues/11126).
 """
 
 import functools
