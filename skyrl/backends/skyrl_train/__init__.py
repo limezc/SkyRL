@@ -17,6 +17,14 @@ from skyrl.backends.skyrl_train.patches.cudnn.preload import preload_cudnn  # no
 
 preload_cudnn()
 
+# Must precede FlashInfer's first import, so its JIT header symlinks point at a stable copy rather than this
+# process's `uv run --isolated` venv (see the module docstring). Does not import FlashInfer.
+from skyrl.backends.skyrl_train.patches.flashinfer.stable_export_headers import (  # noqa: E402
+    install_stable_flashinfer_export_headers,
+)
+
+install_stable_flashinfer_export_headers()
+
 # The pinned transformers has no Beam config; register SkyRL's so `AutoConfig` resolves
 # `model_type="beam"` in every SkyRL process (see the module docstring).
 from skyrl.backends.skyrl_train.patches.transformers.configuration_beam import (  # noqa: E402
