@@ -20,10 +20,15 @@ def _own(out: Tensor, inputs: Sequence[Any]) -> Tensor:
     return out.clone() if any(out is i for i in inputs) else out
 
 
+def op_name(fn: Callable) -> str:
+    """The name of the op that defines ``fn``: ``gdn_op`` for ``gdn_op.<locals>.kernel``. Profiler labels use it."""
+    return getattr(fn, "__qualname__", "op").split(".")[0]
+
+
 class _KernelForwardReferenceBackward(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, kernel_op: Callable, reference_op: Callable, *inputs: Tensor):
-        with torch.no_grad():
+        with torch.no_grad(), torch.profiler.record_function(f"bit_exact/{op_name(kernel_op)}/kernel"):
             out = kernel_op(*inputs)
         outs = tuple(_own(o, inputs) for o in (out if isinstance(out, (tuple, list)) else (out,)))
         ctx.reference_op = reference_op
@@ -36,7 +41,7 @@ class _KernelForwardReferenceBackward(torch.autograd.Function):
     def backward(ctx: Any, *grad_outputs):
         # The first two arguments of forward are the callables.
         needs = ctx.needs_input_grad[2:]
-        with torch.enable_grad():
+        with torch.enable_grad(), torch.profiler.record_function(f"bit_exact/{op_name(ctx.reference_op)}/reference"):
             inputs = tuple(t.detach().requires_grad_(need) for t, need in zip(ctx.saved_tensors, needs))
             out = ctx.reference_op(*inputs)
             outs = out if isinstance(out, (tuple, list)) else (out,)

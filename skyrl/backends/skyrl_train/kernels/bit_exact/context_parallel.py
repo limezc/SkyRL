@@ -14,11 +14,25 @@ whole sequence. The CP path follows the head split of Ulysses-style attention:
 each global position). All ranks hold the same number of rows.
 """
 
+import functools
+
 import torch
 import torch.distributed as dist
 from torch import Tensor
 
 
+def _labelled(fn):
+    """Runs ``fn`` inside a profiler range ``bit_exact/comm/<name>``."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with torch.profiler.record_function(f"bit_exact/comm/{fn.__name__}"):
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
+@_labelled
 def _all_to_all(chunks: Tensor, group) -> Tensor:
     """``out[s]`` = chunk ``rank`` of source rank ``s``, for ``chunks`` of shape ``[size, ...]``."""
     # ``empty_like`` keeps the strides of its input: make ``chunks`` contiguous first, so ``out`` is too.
@@ -91,6 +105,7 @@ class _ReduceRows(torch.autograd.Function):
         return out.view(ctx.size, *grad.shape), None, None
 
 
+@_labelled
 def gather_sequence(x: Tensor, layout) -> Tensor:
     """``[T_local, ...]`` to all rows in global order, ``[T, ...]``. The backward sums each row's gradient on the
     rank that holds the row."""
@@ -98,6 +113,7 @@ def gather_sequence(x: Tensor, layout) -> Tensor:
     return gathered.reshape(-1, *x.shape[1:]).index_select(0, layout.inverse)
 
 
+@_labelled
 def reduce_sequence(y: Tensor, layout) -> Tensor:
     """``[T, ...]`` in global order to this rank's rows, ``[T_local, ...]``, summed over the ranks."""
     t_local = y.shape[0] // layout.size

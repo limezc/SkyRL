@@ -16,6 +16,7 @@ The gradient path (``AllGatherV`` and ``ReduceScatterV``) gathers the tokens and
 on the home rank. Its sum order is free, because only the gradient comes from it.
 """
 
+import functools
 from typing import List, Optional
 
 import torch
@@ -27,6 +28,18 @@ def group_size(group: Optional[dist.ProcessGroup]) -> int:
     return dist.get_world_size(group) if group is not None else 1
 
 
+def _labelled(fn):
+    """Runs ``fn`` inside a profiler range ``bit_exact/comm/<name>``."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with torch.profiler.record_function(f"bit_exact/comm/{fn.__name__}"):
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
+@_labelled
 def token_counts(num_tokens: int, group: dist.ProcessGroup, device) -> List[int]:
     """The token count of every rank in ``group``, in rank order."""
     mine = torch.tensor([num_tokens], dtype=torch.int64, device=device)
@@ -35,6 +48,7 @@ def token_counts(num_tokens: int, group: dist.ProcessGroup, device) -> List[int]
     return [int(c) for c in torch.cat(every).tolist()]
 
 
+@_labelled
 def all_gather_v(x: Tensor, counts: List[int], group: dist.ProcessGroup) -> Tensor:
     """The rows of every rank, rank after rank: ``[sum(counts), ...]``. Ranks can hold different row counts."""
     longest = max(counts)
@@ -45,6 +59,7 @@ def all_gather_v(x: Tensor, counts: List[int], group: dist.ProcessGroup) -> Tens
     return torch.cat([p[:n] for p, n in zip(parts, counts)])
 
 
+@_labelled
 def reduce_scatter_v(y: Tensor, counts: List[int], group: dist.ProcessGroup) -> Tensor:
     """Each rank's rows of ``y`` (``[sum(counts), ...]``), summed over the ranks in rank order."""
     rank = dist.get_rank(group)
@@ -81,6 +96,7 @@ class ReduceScatterV(torch.autograd.Function):
         return all_gather_v(grad, ctx.counts, ctx.group), None, None
 
 
+@_labelled
 def send_rows_home(
     rows: Tensor, experts: Tensor, counts: List[int], experts_per_rank: int, group: dist.ProcessGroup
 ) -> Tensor:
