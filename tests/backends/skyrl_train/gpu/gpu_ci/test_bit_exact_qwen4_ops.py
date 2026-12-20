@@ -133,7 +133,7 @@ def test_gdn_sequences_do_not_depend_on_packing():
 
 def test_gdn_matches_the_reference_and_has_gradients():
     weights = [w.requires_grad_() for w in _gdn_weights()]
-    lengths = (130, 70)
+    lengths = (130, 70, 1, 65)
     x = _randn(sum(lengths), C, seed=0).requires_grad_()
 
     out = ops.gdn_op(x, *weights, _cu(lengths), **GDN_GEOMETRY)
@@ -144,7 +144,9 @@ def test_gdn_matches_the_reference_and_has_gradients():
     for got, want in zip(torch.autograd.grad(out, (x, *weights), g), torch.autograd.grad(ref, (x, *weights), g)):
         assert got.isfinite().all()
         cosine = torch.nn.functional.cosine_similarity(got.float().flatten(), want.float().flatten(), dim=0)
-        assert cosine > 0.98, cosine
+        # The decay parameters (a_log, dt_bias, w_a) are the sensitive ones: the delta rule kernel gives a
+        # wrong gradient for them when it gets FP32 inputs.
+        assert cosine > 0.999, cosine
 
 
 def test_ple_sequences_do_not_depend_on_packing_and_match_the_reference():
