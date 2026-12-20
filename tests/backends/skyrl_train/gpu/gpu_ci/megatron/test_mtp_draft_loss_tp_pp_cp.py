@@ -393,6 +393,10 @@ def training_step(request, module_scoped_ray_init_fixture):
     if torch.cuda.device_count() < WORLD_SIZE:
         pytest.skip(f"needs {WORLD_SIZE} GPUs on one node; only {torch.cuda.device_count()} present")
     backend = request.param
+    if backend == AttnBackend.fused and torch.cuda.get_device_capability() < (9, 0):
+        # Transformer Engine's fused attention takes packed (THD) inputs only on sm90+ (fused_attn.cpp, the
+        # qkv-format check of F16_arbitrary_seqlen), so these cases cannot run on the L4 (sm89) CI nodes.
+        pytest.skip("Transformer Engine's fused attention takes packed (THD) inputs only on sm90+")
     results = run_on_one_node(functools.partial(_training_step_rank, attention_backend=backend), WORLD_SIZE)
     ref = results[0]["reference"]
     print(f"\n===== {backend.name} reference (TP=PP=CP=1): loss {ref['loss']}, {ref['num_tokens']} tokens =====")
