@@ -57,99 +57,25 @@ RUN uv pip install  --system --no-cache-dir \
 ENV CMAKE_ARGS=-DPython_EXECUTABLE=/home/ray/anaconda3/bin/python3
 # --------------------
 
-# ---- EFA layer -------
+# ---- libfabric -------
 # TEMPORARY: remove this layer when the anyscale/ray base image ships EFA installer >= 1.50.0.
-# The anyscale/ray:2.60.1-py312-cu130 base ships EFA installer 1.42.0 (libfabric 2.1.0amzn3.0). That libfabric's shm
-# path reports a same-host GPU-to-GPU read complete before the CUDA copy has finished, so the sharded_rdt weight sync
-# reads stale bytes on EFA nodes (https://github.com/skyrl-project/SkyRL/issues/2850). EFA installer 1.50.0
-# (libfabric 2.6.0amzn1.0) is the first with the fix.
-# EFA installer >= 1.50.0 is required. Older installers ship libfabric < 2.6.0amzn1.0, whose shm
-# path reports a same-host GPU-to-GPU read complete before the CUDA copy has finished. NIXL
-# (Ray RDT, sharded_rdt weight sync) then reads stale bytes: https://github.com/ai-dynamo/nixl/issues/2838
-#   installer 1.42.0 -> libfabric 2.1.0amzn3.0 (affected; this is what the anyscale/ray base ships)
-#   installer 1.47.0 -> libfabric 2.4.0amzn1.0 (affected)
-#   installer 1.50.0 -> libfabric 2.6.0amzn1.0 (first with the async CUDA IPC copy, ofiwg/libfabric#12451)
-#   installer 1.52.0 -> libfabric 2.7.0amzn4.0
-# AWS_OFI_NCCL_VERSION follows the libnccl-ofi version that the same installer ships
-# (1.47.0 -> 1.18.0, 1.52.0 -> 1.23.0).
-ENV EFA_VERSION="1.52.0"
-ENV AWS_OFI_NCCL_VERSION="1.23.0"
-ENV GDRCOPY_VERSION="2.4.1"
-
-RUN <<EOF
-set -e
-sudo apt-get update -y
-# Install EFA
-wget -q https://efa-installer.amazonaws.com/aws-efa-installer-$EFA_VERSION.tar.gz -O /tmp/aws-efa-installer-$EFA_VERSION.tar.gz
-wget -q https://efa-installer.amazonaws.com/aws-efa-installer.key -O /tmp/aws-efa-installer.key && gpg --import /tmp/aws-efa-installer.key
-gpg --fingerprint </tmp/aws-efa-installer.key
-wget -q https://efa-installer.amazonaws.com/aws-efa-installer-$EFA_VERSION.tar.gz.sig -O /tmp/aws-efa-installer-$EFA_VERSION.tar.gz.sig
-gpg --verify /tmp/aws-efa-installer-$EFA_VERSION.tar.gz.sig
-tar -xzf /tmp/aws-efa-installer-$EFA_VERSION.tar.gz -C /tmp
-# --disable-ngc: installer >= 1.5x detects the NVIDIA CUDA base as an NGC container and then installs
-# libnccl-ofi-ngc-v3. That package conflicts with the libnccl-ofi package of the anyscale/ray base
-# ("trying to overwrite ... g5.48xl-topo.xml"), and the installer aborts with exit code 1. Without
-# NGC mode the installer upgrades libnccl-ofi in place, as installer 1.47.0 did.
-cd /tmp/aws-efa-installer && sudo bash efa_installer.sh --yes --skip-kmod --disable-ngc
-cd /tmp
-rm -rf /tmp/aws-efa-installer-$EFA_VERSION.tar.gz /tmp/aws-efa-installer.key /tmp/aws-efa-installer
-sudo ldconfig
-# Fail the build if the install is incomplete or the loader does not resolve libfabric.so.1 to a
-# fixed version.
-LIBFABRIC_VERSION="$(sed -n 's/^Version: //p' /opt/amazon/efa/lib/pkgconfig/libfabric.pc)"
-echo "libfabric version: $LIBFABRIC_VERSION"
-head -1 /opt/amazon/efa_installed_packages
-grep -q "EFA installer version: $EFA_VERSION" /opt/amazon/efa_installed_packages
-ldconfig -p | grep 'libfabric.so.1 ' | grep -q /opt/amazon/efa/lib
-printf '%s\n' 2.6.0 "$LIBFABRIC_VERSION" | sort -V -C
-# Install GDRCopy
-if [ -d "/usr/local/cuda" ]; then
-    echo "Installing gdrcopy for GPU images"
-        sudo apt-get -y install build-essential devscripts debhelper check libsubunit-dev fakeroot pkg-config dkms
-        echo ${GDRCOPY_VERSION}
-        wget -q https://github.com/NVIDIA/gdrcopy/archive/refs/tags/v$GDRCOPY_VERSION.tar.gz -O /tmp/v$GDRCOPY_VERSION.tar.gz
-        tar -xzf /tmp/v$GDRCOPY_VERSION.tar.gz -C /tmp
-        cd /tmp/gdrcopy-${GDRCOPY_VERSION}
-        sudo make -j`nproc` lib_install
-        cd /tmp
-        rm -rf /tmp/gdrcopy-${GDRCOPY_VERSION}
-else
-    echo "Skip installing gdrcopy for CPU images"
-fi
-# Install AWS OFI NCCL
-if [ -d "/usr/local/cuda" ]; then
-    echo "Installing aws-ofi-nccl for GPU images"
-    sudo apt-get install -y autoconf libhwloc-dev
-    # aws-ofi-nccl 1.23.0 has no --with-nccl option (configure reports it as unrecognized).
-    cd /tmp \
-            && git clone --depth=1 https://github.com/aws/aws-ofi-nccl.git -b v${AWS_OFI_NCCL_VERSION} \
-            && cd aws-ofi-nccl \
-            && ./autogen.sh \
-            && ./configure --with-libfabric=/opt/amazon/efa \
-            --with-mpi=/opt/amazon/openmpi \
-            --with-cuda=/usr/local/cuda \
-            --prefix=/usr/local \
-            && make -j`nproc` && sudo make install
-            cd /tmp
-            rm -rf /tmp/aws-ofi-nccl
-    # An "a && b && c" chain does not stop the script under set -e, so check the result.
-    test -f /usr/local/lib/libnccl-net-ofi.so
-else
-    echo "Skip installing aws-ofi-nccl for CPU images"
-fi
-
-# (optional) clean at the very end of the whole image build, not before installs
-sudo apt-get clean
-sudo rm -rf /var/lib/apt/lists/*
-
-EOF
-
-# TEMPORARY: remove this layer when the CI GPU nodes run an NVIDIA driver >= R595.
-# The vLLM 0.35 wheel is built with CUDA 13.2. Its PTX-only kernels (for example the Marlin GPTQ/AWQ kernels) need a
-# driver that supports CUDA 13.2, and the 580 driver on the CI H100 nodes supports only CUDA 13.0. The CUDA forward
-# compatibility package below lets a 580-594 driver run them. It is installed but not put on LD_LIBRARY_PATH: NVIDIA
-# does not support it on drivers >= R610. To use it, prepend /usr/local/cuda-13.2/compat to LD_LIBRARY_PATH on nodes
-# with a 580-594 driver (docker/Dockerfile.megatron-h100-ci does this for the H100 CI image).
-RUN sudo apt-get update && sudo apt-get install -y cuda-compat-13-2=595.91.07-1ubuntu1 \
-    && test -e /usr/local/cuda-13.2/compat/libcuda.so.1 \
-    && sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+# The base image's EFA installer 1.42.0 ships libfabric 2.1.0amzn3.0. Its shm path reports a same-host GPU-to-GPU
+# read complete before the CUDA copy has finished, so the sharded_rdt weight sync reads stale bytes on EFA nodes
+# (https://github.com/skyrl-project/SkyRL/issues/2850). libfabric 2.6.0amzn1.0 (EFA installer 1.50.0) is the first
+# with the fix. Only the libfabric packages are replaced; the rest of the base image's EFA stack (rdma-core,
+# aws-ofi-nccl, Open MPI) stays. libfabric1-aws links rdma-core statically and keeps the libfabric.so.1 ABI.
+ARG EFA_INSTALLER_VERSION=1.52.0
+RUN cd /tmp \
+    && wget -q https://efa-installer.amazonaws.com/aws-efa-installer-${EFA_INSTALLER_VERSION}.tar.gz \
+        https://efa-installer.amazonaws.com/aws-efa-installer-${EFA_INSTALLER_VERSION}.tar.gz.sig \
+        https://efa-installer.amazonaws.com/aws-efa-installer.key \
+    && gpg --import aws-efa-installer.key \
+    && gpg --verify aws-efa-installer-${EFA_INSTALLER_VERSION}.tar.gz.sig aws-efa-installer-${EFA_INSTALLER_VERSION}.tar.gz \
+    && tar -xzf aws-efa-installer-${EFA_INSTALLER_VERSION}.tar.gz \
+    && sudo dpkg -i aws-efa-installer/DEBS/UBUNTU2204/x86_64/libfabric1-aws_*.deb \
+        aws-efa-installer/DEBS/UBUNTU2204/x86_64/libfabric-aws-bin_*.deb \
+        aws-efa-installer/DEBS/UBUNTU2204/x86_64/libfabric-aws-dev_*.deb \
+    && sudo ldconfig \
+    && ldconfig -p | grep 'libfabric.so.1 ' | grep -q /opt/amazon/efa/lib \
+    && printf '%s\n' 2.6.0 "$(sed -n 's/^Version: //p' /opt/amazon/efa/lib/pkgconfig/libfabric.pc)" | sort -V -C \
+    && rm -rf /tmp/aws-efa-installer*
