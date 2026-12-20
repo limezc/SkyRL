@@ -1036,6 +1036,24 @@ def qsa_op(
 # ------------------------------------------------------------------------------------------------
 
 
+def _expert_mlp(rows: Tensor, counts: Tensor, w_gate_up: Tensor, w_down: Tensor, *, grouped: bool) -> Tensor:
+    """``down_e(silu(gate_e(r)) * up_e(r))`` for rows sorted by expert; expert ``e`` owns the next ``counts[e]`` rows.
+
+    ``grouped`` runs each projection of all experts as one grouped GEMM. The other path runs one GEMM pair per
+    expert. Both give the same values.
+    """
+    if grouped:
+        ends = counts.cumsum(0).to(torch.int32)
+        gate, up = torch._grouped_mm(rows, w_gate_up.transpose(1, 2), offs=ends).chunk(2, dim=-1)
+        return torch._grouped_mm(F.silu(gate) * up, w_down.transpose(1, 2), offs=ends)
+    outs = []
+    for expert, part in enumerate(rows.split(counts.tolist())):
+        if part.shape[0]:
+            gate, up = F.linear(part, w_gate_up[expert]).chunk(2, dim=-1)
+            outs.append(F.linear(F.silu(gate) * up, w_down[expert]))
+    return torch.cat(outs)
+
+
 def moe_reference(
     x: Tensor,
     w_router: Tensor,
@@ -1078,18 +1096,14 @@ def moe_reference(
         experts = torch.where((experts >= 0).all(dim=-1, keepdim=True), experts, own_experts)
         values = logits.gather(-1, experts)
     weights = torch.softmax(values, dim=-1)
-    # Group the (token, expert) pairs by expert, run one GEMM pair per expert, and put the results back in
-    # pair order. One gather, one split and one concatenation keep the autograd graph independent of the
-    # number of experts apart from the GEMMs themselves.
+    # Group the (token, expert) pairs by expert, run the expert MLPs, and put the results back in pair order.
     order = torch.argsort(experts.flatten(), stable=True)
-    counts = torch.bincount(experts.flatten(), minlength=w_down.shape[0]).tolist()
-    grouped = x.index_select(0, torch.div(order, top_k, rounding_mode="floor")).split(counts)
-    outs = []
-    for expert, rows in enumerate(grouped):
-        if rows.shape[0]:
-            gate, up = F.linear(rows, w_gate_up[expert]).chunk(2, dim=-1)
-            outs.append(F.linear(F.silu(gate) * up, w_down[expert]))
-    pairs = torch.cat(outs).index_select(0, torch.argsort(order)).float().view(t, top_k, hidden)
+    counts = torch.bincount(experts.flatten(), minlength=w_down.shape[0])
+    # ``order`` is a permutation of the pairs, so the backward of this gather adds nothing at one index twice.
+    # A gather of token rows by token index would: its backward sums the pairs of a token in a varying order.
+    rows = x[:, None, :].expand(t, top_k, hidden).reshape(t * top_k, hidden).index_select(0, order)
+    routed_out = _expert_mlp(rows, counts, w_gate_up, w_down, grouped=x.is_cuda and hasattr(torch, "_grouped_mm"))
+    pairs = routed_out.index_select(0, torch.argsort(order)).float().view(t, top_k, hidden)
     routed = (pairs * weights[:, :, None]).sum(dim=1)
     return routed.to(x.dtype), shared, shared_gate
 

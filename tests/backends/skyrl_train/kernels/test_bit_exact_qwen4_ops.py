@@ -396,3 +396,21 @@ def test_moe_block_layout_has_the_same_bytes_as_the_vllm_conversion():
     for mine, theirs in zip(got, want):
         assert mine.shape == theirs.shape
         assert torch.equal(mine.view(torch.uint8), theirs.view(torch.uint8))
+
+
+def test_expert_mlp_grouped_gemm_equals_the_per_expert_gemms():
+    if not hasattr(torch, "_grouped_mm"):
+        pytest.skip("needs torch._grouped_mm")
+    from skyrl.backends.skyrl_train.kernels.bit_exact.qwen4_ops import _expert_mlp
+
+    g = torch.Generator().manual_seed(0)
+    counts = torch.tensor([3, 0, 9, 1])  # one expert without rows
+    rows = torch.randn(int(counts.sum()), 16, generator=g).bfloat16().requires_grad_()
+    w_gate_up = torch.randn(4, 32, 16, generator=g).bfloat16()
+    w_down = torch.randn(4, 16, 16, generator=g).bfloat16()
+
+    grouped = _expert_mlp(rows, counts, w_gate_up, w_down, grouped=True)
+    looped = _expert_mlp(rows, counts, w_gate_up, w_down, grouped=False)
+    assert torch.equal(grouped, looped)
+    grad_out = torch.randn(looped.shape, generator=g).bfloat16()
+    assert torch.equal(torch.autograd.grad(grouped, rows, grad_out)[0], torch.autograd.grad(looped, rows, grad_out)[0])
