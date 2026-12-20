@@ -197,7 +197,10 @@ def _causal_depthwise_conv(x: Tensor, weight: Tensor, cu_seqlens: Tensor, dilati
     pad = (weight.shape[-1] - 1) * dilation
     cu_seqlens = cu_seqlens.to(x.device).long()
     num_seqs = cu_seqlens.numel() - 1
-    sequence = torch.repeat_interleave(torch.arange(num_seqs, device=x.device), cu_seqlens.diff())
+    # ``output_size`` spares the device sync that reads the total length.
+    sequence = torch.repeat_interleave(
+        torch.arange(num_seqs, device=x.device), cu_seqlens.diff(), output_size=x.shape[0]
+    )
     padded_row = torch.arange(x.shape[0], device=x.device) + pad * (sequence + 1)
     padded = x.new_zeros((x.shape[0] + pad * num_seqs, x.shape[1]), dtype=torch.float32)
     padded = padded.index_copy(0, padded_row, x.float())
