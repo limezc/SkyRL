@@ -30,6 +30,42 @@ def extract_solution(solution_str):
     return final_solution
 
 
+def make_map_fn(split, env_class="gsm8k"):
+    instruction_following = 'Let\'s think step by step and output the final answer after "####".'
+    data_source = "openai/gsm8k"
+
+    def process_fn(example, idx):
+        question_raw = example.pop("question")
+
+        question = question_raw + " " + instruction_following
+
+        answer_raw = example.pop("answer")
+        solution = extract_solution(answer_raw)
+        data = {
+            "data_source": data_source,
+            "prompt": [
+                {
+                    "role": "user",
+                    "content": question,
+                }
+            ],
+            "env_class": env_class,
+            "reward_spec": {
+                "method": "rule",
+                "ground_truth": solution,
+            },
+            "extra_info": {
+                "split": split,
+                "index": idx,
+                "answer": answer_raw,
+                "question": question_raw,
+            },
+        }
+        return data
+
+    return process_fn
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--output_dir", default="~/data/gsm8k")
@@ -38,6 +74,12 @@ if __name__ == "__main__":
         type=int,
         default=None,
         help="If set, truncate the training split to this many examples.",
+    )
+    parser.add_argument(
+        "--env_class",
+        default="gsm8k",
+        help="Row-level env_class written to every example; it takes precedence over the launcher's "
+        "environment.env_class. Use gsm8k_multi_reward for GDPO.",
     )
 
     args = parser.parse_args()
@@ -55,43 +97,8 @@ if __name__ == "__main__":
         max_len = min(args.max_train_dataset_length, len(train_dataset))
         train_dataset = train_dataset.select(range(max_len))
 
-    instruction_following = 'Let\'s think step by step and output the final answer after "####".'
-
-    # add a row to each data item that represents a unique id
-    def make_map_fn(split):
-        def process_fn(example, idx):
-            question_raw = example.pop("question")
-
-            question = question_raw + " " + instruction_following
-
-            answer_raw = example.pop("answer")
-            solution = extract_solution(answer_raw)
-            data = {
-                "data_source": data_source,
-                "prompt": [
-                    {
-                        "role": "user",
-                        "content": question,
-                    }
-                ],
-                "env_class": "gsm8k",
-                "reward_spec": {
-                    "method": "rule",
-                    "ground_truth": solution,
-                },
-                "extra_info": {
-                    "split": split,
-                    "index": idx,
-                    "answer": answer_raw,
-                    "question": question_raw,
-                },
-            }
-            return data
-
-        return process_fn
-
-    train_dataset = train_dataset.map(function=make_map_fn("train"), with_indices=True)
-    val_dataset = val_dataset.map(function=make_map_fn("test"), with_indices=True)
+    train_dataset = train_dataset.map(function=make_map_fn("train", args.env_class), with_indices=True)
+    val_dataset = val_dataset.map(function=make_map_fn("test", args.env_class), with_indices=True)
 
     output_dir = args.output_dir
     os.makedirs(output_dir, exist_ok=True)

@@ -15,6 +15,7 @@ from skyrl.train.generators.utils import (
     get_metrics_from_generator_output,
     get_rollout_metrics,
     merge_stepwise_output,
+    prepare_generator_input,
     slice_generator_output,
 )
 from skyrl.train.utils.utils import validate_cfg
@@ -989,3 +990,24 @@ def test_compute_turn_token_counts():
 
     # Mixed batch: only the trajectory with assistant tokens contributes.
     assert compute_turn_token_counts([[], [0, 0], [1, 1, 1]]) == [3]
+
+
+def test_prepare_generator_input_row_env_class_takes_precedence():
+    """Row-level env_class wins over the launcher default; rows without one fall back to it.
+
+    This is why the GDPO quick start prepares the dataset with --env_class gsm8k_multi_reward.
+    """
+    prompts = [
+        {"prompt": [{"role": "user", "content": "q1"}], "env_class": "gsm8k", "env_extras": {}, "uid": "u1"},
+        {"prompt": [{"role": "user", "content": "q2"}], "env_class": None, "env_extras": {}, "uid": "u2"},
+    ]
+    generator_input, uids = prepare_generator_input(
+        prompts,
+        n_samples_per_prompt=2,
+        sampling_params={},
+        default_env_class="gsm8k_multi_reward",
+        training_phase="train",
+        global_step=0,
+    )
+    assert generator_input["env_classes"] == ["gsm8k", "gsm8k", "gsm8k_multi_reward", "gsm8k_multi_reward"]
+    assert uids == ["u1", "u1", "u2", "u2"]

@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, NotRequired, Optional, TypedDict
+from typing import Any, Dict, List, Optional, TypedDict
 from skyrl_gym import Env
 from typing import Tuple
 
@@ -6,15 +6,20 @@ MessageType = Dict[str, str]
 ConversationType = List[MessageType]
 
 
-class BaseTextEnvStepOutput(TypedDict):
+# total=False base instead of typing.NotRequired: skyrl-gym supports Python 3.10,
+# where typing.NotRequired (3.11+) is unavailable.
+class _OptionalStepOutputFields(TypedDict, total=False):
+    # Optional per-channel reward breakdown (e.g. {"correct": 1.0, "format": 0.0}).
+    # Required by advantage estimators that normalize each channel separately (e.g. GDPO).
+    reward_components: Dict[str, float]
+
+
+class BaseTextEnvStepOutput(_OptionalStepOutputFields):
     observations: ConversationType  # OpenAI API Messages Format
     reward: float
     done: bool
     metadata: Dict[str, Any]
     postprocessed_action: Optional[str] = None
-    # Optional per-channel reward breakdown (e.g. {"correct": 1.0, "format": 0.0}).
-    # Required by advantage estimators that normalize each channel separately (e.g. GDPO).
-    reward_components: NotRequired[Dict[str, float]]
 
 
 class BaseTextEnv(Env[ConversationType, str]):

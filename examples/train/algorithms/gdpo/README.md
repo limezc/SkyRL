@@ -32,10 +32,19 @@ unaffected. Custom environments can emit any channels by adding `reward_componen
 `BaseTextEnvStepOutput`. Channel values must be finite: NaN/inf propagates through the group
 mean/std into the advantages, the same convention as scalar GRPO rewards.
 
+Because the scalar reward is a sum, reward-based pass@N (`reward/avg_pass_at_N`, `eval/all/pass_at_N`)
+counts a trajectory as passing when **any** channel is positive — a wrong but well-formatted, short
+answer passes on `format`+`length` alone. Use the correctness metrics instead:
+`reward/correct/avg_pass_at_N` (training) and `environment/correct` (rollout/eval, reported by the
+env's `get_metrics`).
+
 ## Quick start
 
 ```bash
-uv run examples/train/gsm8k/gsm8k_dataset.py --output_dir $HOME/data/gsm8k
+# --env_class is required: the row-level env_class in the parquet takes precedence over
+# the launcher's environment.env_class, so a plain gsm8k dataset would fail GDPO's
+# reward_components check on the first batch.
+uv run examples/train/gsm8k/gsm8k_dataset.py --output_dir $HOME/data/gsm8k --env_class gsm8k_multi_reward
 export WANDB_API_KEY=<your_key_here>  # or LOGGER=console
 bash examples/train/algorithms/gdpo/run_gdpo_gsm8k.sh
 ```

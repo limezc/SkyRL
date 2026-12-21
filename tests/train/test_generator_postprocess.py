@@ -281,3 +281,82 @@ def test_gdpo_per_channel_metrics():
         assert trainer.all_metrics[f"reward/{name}/mean_positive_reward"] == 0.5
     assert trainer.all_metrics["reward/correct/avg_raw_reward"] == 0.5
     assert trainer.all_metrics["reward/format/avg_raw_reward"] == 0.0
+
+
+def test_zero_variance_filter_applies_to_token_level_rewards():
+    """The non-batched generator emits token-level rewards; filtering must still run."""
+    config = create_config(4)
+    config.trainer.algorithm.zero_variance_filter = True
+    trainer = _make_trainer(config)
+
+    generator_output: GeneratorOutput = {
+        "prompt_token_ids": [[1]] * 4,
+        "response_ids": [[3, 4]] * 4,
+        # Group a: flat summed reward (1, 1) -> drop. Group b: (1, 0) -> keep.
+        "rewards": [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [0.0, 0.0]],
+        "loss_masks": [[1, 1]] * 4,
+        "stop_reasons": ["stop"] * 4,
+        "rollout_metrics": None,
+    }
+    trainer.all_metrics = {}
+    result, _ = trainer.postprocess_generator_output(generator_output, ["a", "a", "b", "b"])
+
+    assert result["loss_masks"] == [[0, 0], [0, 0], [1, 1], [1, 1]]
+    assert trainer.all_metrics["reward/num_zero_variance_filtered"] == 1
+    # Token-level rewards pass through unchanged.
+    assert result["rewards"] == [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [0.0, 0.0]]
+
+
+def test_zero_variance_filter_gdpo_token_level_components():
+    """GDPO channel-aware filtering also runs on the token-level (non-batched) path."""
+    config = create_config(4)
+    config.trainer.algorithm.advantage_estimator = "gdpo"
+    config.trainer.algorithm.zero_variance_filter = True
+    trainer = _make_trainer(config)
+
+    generator_output: GeneratorOutput = {
+        "prompt_token_ids": [[1]] * 4,
+        "response_ids": [[3, 4]] * 4,
+        "rewards": [[0.0, 1.0], [0.0, 1.0], [0.0, 2.0], [0.0, 2.0]],
+        "loss_masks": [[1, 1]] * 4,
+        "stop_reasons": ["stop"] * 4,
+        "rollout_metrics": None,
+        "reward_components": [
+            # Group a: flat sum, channels vary -> keep.
+            {"correct": 1.0, "format": 0.0},
+            {"correct": 0.0, "format": 1.0},
+            # Group b: every channel flat -> drop.
+            {"correct": 1.0, "format": 1.0},
+            {"correct": 1.0, "format": 1.0},
+        ],
+    }
+    trainer.all_metrics = {}
+    result, _ = trainer.postprocess_generator_output(generator_output, ["a", "a", "b", "b"])
+
+    assert result["loss_masks"] == [[1, 1], [1, 1], [0, 0], [0, 0]]
+    assert trainer.all_metrics["reward/num_zero_variance_filtered"] == 1
+
+
+def test_zero_variance_filter_step_wise_uses_last_step():
+    """Step-wise filtering decides on last-step rows and drops every step of a filtered group."""
+    config = create_config(8)
+    config.generator.step_wise_trajectories = True
+    config.trainer.algorithm.zero_variance_filter = True
+    trainer = _make_trainer(config)
+
+    # Rows 0-3: group a (two samples, two steps each), flat last-step reward -> drop all steps.
+    # Rows 4-7: group b, varying last-step reward -> keep all steps.
+    generator_output: GeneratorOutput = {
+        "prompt_token_ids": [[1]] * 8,
+        "response_ids": [[3, 4]] * 8,
+        "rewards": [[0.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.0, 0.0]],
+        "loss_masks": [[1, 1]] * 8,
+        "stop_reasons": ["stop"] * 8,
+        "rollout_metrics": None,
+        "is_last_step": [False, True, False, True, False, True, False, True],
+    }
+    trainer.all_metrics = {}
+    result, _ = trainer.postprocess_generator_output(generator_output, ["a", "a", "a", "a", "b", "b", "b", "b"])
+
+    assert result["loss_masks"] == [[0, 0]] * 4 + [[1, 1]] * 4
+    assert trainer.all_metrics["reward/num_zero_variance_filtered"] == 1
