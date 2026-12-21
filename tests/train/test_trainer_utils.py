@@ -32,6 +32,7 @@ from skyrl.train.utils.trainer_utils import (
     validate_consistency_for_latest_checkpoint,
     validate_generator_output,
     zero_variance_filter,
+    zero_variance_filter_components,
 )
 from tests.backends.skyrl_train.sample_support_helpers import csr
 from tests.train.util import example_dummy_config
@@ -734,6 +735,44 @@ def test_zero_variance_filter_single_live_trajectory_kept():
     num_loss_tokens = [2, 0]
 
     assert zero_variance_filter(rewards, uids, num_loss_tokens=num_loss_tokens) == [0, 1]
+
+
+def test_zero_variance_filter_components_keeps_group_if_any_channel_varies():
+    """A group with a flat summed reward is kept when individual channels vary (GDPO signal)."""
+    components = [
+        {"correct": 1.0, "format": 0.0},
+        {"correct": 0.0, "format": 1.0},
+        {"correct": 1.0, "format": 1.0},
+        {"correct": 1.0, "format": 1.0},
+    ]
+    uids = ["a", "a", "b", "b"]
+
+    # Group "a": summed rewards are flat (1, 1) but both channels vary -> keep.
+    # Group "b": every channel is flat -> drop.
+    assert zero_variance_filter_components(components, uids) == [0, 1]
+
+
+def test_zero_variance_filter_components_respects_live_mask():
+    components = [{"c": 1.0}, {"c": 1.0}, {"c": 0.0}]
+    uids = ["a", "a", "a"]
+
+    assert zero_variance_filter_components(components, uids, num_loss_tokens=[2, 2, 0]) == []
+
+
+def test_validate_generator_output_reward_components_key_mismatch():
+    generator_output = GeneratorOutput(
+        prompt_token_ids=[[1], [2]],
+        response_ids=[[10], [20]],
+        rewards=[1.0, 0.0],
+        loss_masks=[[1], [1]],
+        stop_reasons=["stop", "stop"],
+        rollout_metrics={},
+        rollout_logprobs=None,
+        reward_components=[{"correct": 1.0}, {"format": 0.0}],
+    )
+
+    with pytest.raises(AssertionError, match="same keys"):
+        validate_generator_output(2, generator_output)
 
 
 def test_validate_generator_output_valid_case():

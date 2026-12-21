@@ -2279,3 +2279,25 @@ def test_runtime_environment_has_no_nvfp4_env_without_expert_nvfp4(monkeypatch):
     cfg = _make_validated_test_config()
     cfg.trainer.strategy = "megatron"
     assert _nvfp4_env(prepare_runtime_environment(cfg)) == {}
+
+
+class TestGDPOValidation:
+    def test_gdpo_accepted(self):
+        cfg = _make_validated_test_config()
+        cfg.trainer.algorithm.advantage_estimator = "gdpo"
+        validate_cfg(cfg)
+
+    def test_gdpo_rejects_advantage_batch_normalize(self):
+        cfg = _make_validated_test_config()
+        cfg.trainer.algorithm.advantage_estimator = "gdpo"
+        cfg.trainer.algorithm.advantage_batch_normalize = True
+        with pytest.raises(ValueError, match="advantage_batch_normalize"):
+            validate_cfg(cfg)
+
+    def test_gdpo_rejects_use_kl_in_reward(self):
+        cfg = _make_validated_test_config()
+        cfg.trainer.algorithm.advantage_estimator = "gdpo"
+        cfg.trainer.algorithm.use_kl_in_reward = True
+        cfg.trainer.algorithm.use_kl_loss = False
+        with pytest.raises(ValueError, match="use_kl_in_reward"):
+            validate_cfg(cfg)

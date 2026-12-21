@@ -42,6 +42,7 @@ def test_generator_output_concatenation():
         "env_metrics",
         "pixel_values",
         "image_grid_thw",
+        "reward_components",
     ]
     assert set(GeneratorOutput.__annotations__.keys()) == set(expected_fields), (
         "GeneratorOutput fields are not what we expect. "
@@ -59,6 +60,7 @@ def test_generator_output_concatenation():
         # Routes cover every trained token.
         "rollout_expert_indices": [np.zeros((3, 1, 2), dtype=np.uint8), np.ones((3, 1, 2), dtype=np.uint8)],
         "rollout_sample_support": [csr([[1, 2], [1, 2]]), csr([[3, 4], [3, 4]])],
+        "reward_components": [{"correct": 1.0, "format": 0.0}, {"correct": 0.0, "format": 1.0}],
     }
 
     generator_output_2: GeneratorOutput = {
@@ -70,6 +72,7 @@ def test_generator_output_concatenation():
         "rollout_logprobs": [[0.5, 0.6, 0.7], [0.8]],
         "rollout_expert_indices": [np.full((5, 1, 2), 2, dtype=np.uint8), np.full((1, 1, 2), 3, dtype=np.uint8)],
         "rollout_sample_support": [csr([[5, 6], [5, 6], [5, 6]]), csr([[7, 8]])],
+        "reward_components": [{"correct": 1.0, "format": 1.0}, {"correct": 0.0, "format": 0.0}],
     }
 
     generator_outputs = [generator_output_1, generator_output_2]
@@ -88,6 +91,12 @@ def test_generator_output_concatenation():
         [7, 8],
     ]
     assert [int(routes.flat[0]) for routes in concatenated_output["rollout_expert_indices"]] == [0, 1, 2, 3]
+    assert concatenated_output["reward_components"] == [
+        {"correct": 1.0, "format": 0.0},
+        {"correct": 0.0, "format": 1.0},
+        {"correct": 1.0, "format": 1.0},
+        {"correct": 0.0, "format": 0.0},
+    ]
     reversed_output = concatenate_generator_outputs([generator_output_2, generator_output_1])
     assert [dense(rows)[0].tolist() for rows in reversed_output["rollout_sample_support"]] == [
         [5, 6],
@@ -138,6 +147,25 @@ def test_side_channel_concatenation_rejects_a_mix(side_channel):
     missing = make_output(None)
     for outputs in ([populated, missing], [missing, populated]):
         with pytest.raises(ValueError, match=f"all have null {side_channel}"):
+            concatenate_generator_outputs(outputs)
+
+
+def test_reward_components_concatenation_rejects_a_mix():
+    def make_output(value) -> GeneratorOutput:
+        return {
+            "prompt_token_ids": [[1]],
+            "response_ids": [[10]],
+            "rewards": [1.0],
+            "loss_masks": [[1]],
+            "stop_reasons": ["stop"],
+            "rollout_logprobs": None,
+            "reward_components": value,
+        }
+
+    populated = make_output([{"correct": 1.0}])
+    missing = make_output(None)
+    for outputs in ([populated, missing], [missing, populated]):
+        with pytest.raises(ValueError, match="all have null reward_components"):
             concatenate_generator_outputs(outputs)
 
 

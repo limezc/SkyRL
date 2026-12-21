@@ -219,7 +219,15 @@ def get_metrics_from_generator_output(generator_output: GeneratorOutput, uids: L
 
     Rewards can be either per-trajectory or per-token, and metrics are computed correspondingly.
     """
-    rewards: Union[List[float], List[List[float]]] = generator_output["rewards"]
+    return get_metrics_from_rewards(generator_output["rewards"], uids)
+
+
+@torch.no_grad()
+def get_metrics_from_rewards(rewards: Union[List[float], List[List[float]]], uids: List[str]) -> MetricsOutput:
+    """Same metrics as `get_metrics_from_generator_output`, computed directly from a rewards list.
+
+    Also used for per-channel reward components, where there is no full generator output.
+    """
     if not len(rewards):
         raise ValueError(f"`rewards` must be a non-empty list, got {rewards}")
 
@@ -266,6 +274,35 @@ def _flatten_field(generator_outputs: List[GeneratorOutput], key: str) -> list:
     for go in generator_outputs:
         flat.extend(go[key])
     return flat
+
+
+def collate_reward_components(
+    components: List[Optional[Dict[str, float]]],
+) -> Optional[List[Dict[str, float]]]:
+    """All-or-none collection of per-row reward components: the list if every row has them,
+    None if no row has them, and an error on a mix (a partial batch would silently bias
+    per-channel normalization)."""
+    present = [c for c in components if c is not None]
+    if not present:
+        return None
+    if len(present) != len(components):
+        raise ValueError("reward_components must be reported for every row or for none, but received a mix")
+    return components
+
+
+def sum_reward_components(components: List[Dict[str, float]]) -> Dict[str, float]:
+    """Sum per-step reward components across the turns of one trajectory.
+
+    Every step must report the same channels so the sum stays aligned across trajectories.
+    """
+    keys = set(components[0])
+    totals = {k: 0.0 for k in components[0]}
+    for c in components:
+        if set(c) != keys:
+            raise ValueError(f"reward_components keys must match across env steps, got {sorted(keys)} and {sorted(c)}")
+        for k, v in c.items():
+            totals[k] += v
+    return totals
 
 
 def _concat_optional_field(
@@ -316,7 +353,12 @@ def concatenate_generator_outputs(
     """
     assert len(generator_outputs) > 0
     # Per-token side channels must be populated consistently across batches.
-    for all_or_nothing_field in ("rollout_logprobs", "rollout_expert_indices", "rollout_sample_support"):
+    for all_or_nothing_field in (
+        "rollout_logprobs",
+        "rollout_expert_indices",
+        "rollout_sample_support",
+        "reward_components",
+    ):
         present = [output.get(all_or_nothing_field) is not None for output in generator_outputs]
         if any(present) and not all(present):
             raise ValueError(
@@ -333,6 +375,7 @@ def concatenate_generator_outputs(
         "rollout_logprobs": _concat_optional_field(generator_outputs, "rollout_logprobs"),
         "rollout_expert_indices": _concat_optional_field(generator_outputs, "rollout_expert_indices"),
         "rollout_sample_support": _concat_optional_field(generator_outputs, "rollout_sample_support"),
+        "reward_components": _concat_optional_field(generator_outputs, "reward_components"),
         "trajectory_generation_times": _concat_optional_field(generator_outputs, "trajectory_generation_times"),
         "trajectory_time_splits": _concat_optional_field(generator_outputs, "trajectory_time_splits"),
     }
@@ -877,6 +920,7 @@ def _merge_single_trajectory(gen_out: GeneratorOutput) -> GeneratorOutput:
     has_logprobs = gen_out.get("rollout_logprobs") is not None
     has_stop_reasons = gen_out.get("stop_reasons") is not None
     has_sample_support = gen_out.get("rollout_sample_support") is not None
+    has_reward_components = gen_out.get("reward_components") is not None
 
     # Per-field output accumulators.
     # Fields that we take from all the entries in the merge group
@@ -893,6 +937,8 @@ def _merge_single_trajectory(gen_out: GeneratorOutput) -> GeneratorOutput:
     out_stop_reasons: Optional[List[str]] = [] if has_stop_reasons else None
     out_trajectory_ids: list = []
     out_is_last_step: List[bool] = []
+    # Like per-turn scalar rewards, components come from the last turn of the merge group.
+    out_reward_components: Optional[List[Dict[str, float]]] = [] if has_reward_components else None
 
     # Accumulator for the current merge group
     acc_prompt: List[int] = list(gen_out["prompt_token_ids"][0])
@@ -917,6 +963,8 @@ def _merge_single_trajectory(gen_out: GeneratorOutput) -> GeneratorOutput:
         out_rewards.append(acc_rewards_tokens if is_token_level_rewards else gen_out["rewards"][last])
         if has_stop_reasons:
             out_stop_reasons.append(gen_out["stop_reasons"][last])
+        if has_reward_components:
+            out_reward_components.append(gen_out["reward_components"][last])
         out_trajectory_ids.append(gen_out["trajectory_ids"][last])
         out_is_last_step.append(gen_out["is_last_step"][last])
 
@@ -973,6 +1021,7 @@ def _merge_single_trajectory(gen_out: GeneratorOutput) -> GeneratorOutput:
         "stop_reasons": out_stop_reasons,
         "rollout_logprobs": out_logprobs,
         "rollout_sample_support": out_sample_support,
+        "reward_components": out_reward_components,
         "trajectory_ids": out_trajectory_ids,
         "rollout_expert_indices": None,
         "is_last_step": out_is_last_step,

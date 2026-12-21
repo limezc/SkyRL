@@ -677,6 +677,26 @@ def zero_variance_filter(
     return [i for i, uid in enumerate(uids) if uid in kept_uids_set]
 
 
+def zero_variance_filter_components(
+    reward_components: List[Dict[str, float]],
+    uids: List[str],
+    num_loss_tokens: Optional[List[int]] = None,
+    tol: float = 0.0,
+) -> List[int]:
+    """Union of per-channel ``zero_variance_filter`` results: keep a group if any channel varies.
+
+    With decoupled per-channel normalization (e.g. GDPO), a group whose summed reward is flat can
+    still carry signal in individual channels, so filtering on the sum would drop trainable groups.
+    """
+    names = sorted(reward_components[0])
+    if not names:
+        return list(range(len(uids)))
+    kept = set()
+    for name in names:
+        kept.update(zero_variance_filter([c[name] for c in reward_components], uids, num_loss_tokens, tol))
+    return sorted(kept)
+
+
 def validate_generator_output(
     num_prompts: int,
     generator_output: GeneratorOutput,
@@ -728,6 +748,7 @@ def validate_generator_output(
             "is_last_step",
             "pixel_values",
             "image_grid_thw",
+            "reward_components",
         ]:
             assert len(generator_output[key]) == len(generator_output["response_ids"]), (
                 f"Generator output {key} length must be equal to response_ids length, "
@@ -769,6 +790,13 @@ def validate_generator_output(
         assert all(
             not isinstance(reward, list) for reward in rewards
         ), "rewards must be `List[float]` or `List[List[float]]`"
+
+    reward_components = generator_output.get("reward_components")
+    if reward_components is not None:
+        first_keys = set(reward_components[0])
+        assert first_keys and all(
+            set(c) == first_keys for c in reward_components
+        ), "reward_components must be non-empty dicts with the same keys on every row"
 
     _validate_per_token_side_channels(generator_output, step_wise)
 

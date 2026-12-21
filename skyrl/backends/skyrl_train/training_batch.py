@@ -562,6 +562,8 @@ class TrainingInput(TypedDict, total=False):
     advantages: Float[torch.Tensor, "batch_size response_len"]  # per-token advantage
     kl: Float[torch.Tensor, "batch_size response_len"]  # per-token KL, current vs reference policy
     rewards: Optional[Float[torch.Tensor, "batch_size response_len"]]  # env reward, typically only on the last token
+    # Raw per-channel rewards; column names in metadata["reward_component_names"]. Used by GDPO.
+    reward_components: Optional[Float[torch.Tensor, "batch_size num_components"]]
     rollout_logprobs: Optional[Float[torch.Tensor, "batch_size response_len"]]  # sampling policy; off-policy corr.
     # MoE router replay, packed to real tokens: values [sum(seq_len_i), layer_num, topk] + cu_seqlens
     rollout_expert_indices: Optional[PackedTensor]

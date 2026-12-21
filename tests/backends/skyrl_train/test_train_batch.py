@@ -597,6 +597,7 @@ EXPECTED_TRAINING_INPUT_FIELDS = {
     "advantages",
     "kl",
     "rewards",
+    "reward_components",
     "rollout_logprobs",
     "rollout_expert_indices",
     "router_padding_mask",
@@ -625,6 +626,7 @@ def _make_full_training_batch(batch_size: int = 4, seq_len: int = 5) -> Training
         "advantages": torch.randn(batch_size, seq_len),
         "kl": torch.randn(batch_size, seq_len),
         "rewards": torch.randn(batch_size, seq_len),
+        "reward_components": torch.randn(batch_size, 3),
         "rollout_logprobs": torch.randn(batch_size, seq_len),
         # The fixture is fully attended, so each route segment has seq_len rows.
         "rollout_expert_indices": PackedTensor(

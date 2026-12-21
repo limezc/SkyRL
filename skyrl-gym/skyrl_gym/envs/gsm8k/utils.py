@@ -61,3 +61,19 @@ def compute_score(solution_str, ground_truth, method="strict", format_score=0.0,
             return score
         else:
             return format_score
+
+
+def compute_score_components(solution_str, ground_truth, max_response_chars=1024):
+    """Per-channel GSM8K rewards for decoupled-normalization estimators (e.g. GDPO).
+
+    Returns a dict of binary channels:
+        correct: the strictly-extracted answer matches the ground truth.
+        format: the response contains a strictly-formatted '#### <number>' answer.
+        length: the response is within max_response_chars characters.
+    """
+    answer = extract_solution(solution_str=solution_str, method="strict")
+    return {
+        "correct": float(answer is not None and answer == ground_truth),
+        "format": float(answer is not None),
+        "length": float(len(solution_str) <= max_response_chars),
+    }

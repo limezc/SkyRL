@@ -772,3 +772,35 @@ def test_rows_to_training_input_without_rewards_has_no_rewards_tensor(tokenizer)
     assert batch["rewards"] is None
     assert batch["loss_mask"].tolist() == [[1.0, 1.0]]
     assert batch.batch_size == 1
+
+
+def test_rows_to_training_input_collates_reward_components(tokenizer):
+    rows = {
+        "prompt_token_ids": [[1, 2], [1, 2]],
+        "response_ids": [[3, 4], [5]],
+        "loss_masks": [[1, 1], [1]],
+        "rewards": [torch.tensor([0.0, 3.0]), torch.tensor([1.0])],
+        "reward_components": [
+            {"correct": 1.0, "format": 1.0, "length": 1.0},
+            {"correct": 0.0, "format": 0.0, "length": 1.0},
+        ],
+    }
+    batch = rows_to_training_input(
+        rows, RowCollation(pad_token_id=tokenizer.pad_token_id, max_seq_len=None, require_rollout_logprobs=False)
+    )
+
+    assert batch["reward_components"].shape == (2, 3)
+    assert batch["reward_components"].dtype == torch.float32
+    # Columns follow sorted component names.
+    assert batch.metadata["reward_component_names"] == ["correct", "format", "length"]
+    assert batch["reward_components"].tolist() == [[1.0, 1.0, 1.0], [0.0, 0.0, 1.0]]
+
+
+def test_rows_to_training_input_without_components_has_none(tokenizer):
+    batch = rows_to_training_input(
+        {"prompt_token_ids": [[10]], "response_ids": [[11, 12]], "loss_masks": [[1, 1]]},
+        RowCollation(pad_token_id=tokenizer.pad_token_id, max_seq_len=None, require_rollout_logprobs=False),
+    )
+
+    assert batch["reward_components"] is None
+    assert "reward_component_names" not in batch.metadata

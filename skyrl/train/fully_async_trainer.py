@@ -61,6 +61,7 @@ from skyrl.train.utils.trainer_utils import (
     get_group_completion_metrics,
     get_intra_group_completion_time_std_cv,
     zero_variance_filter,
+    zero_variance_filter_components,
 )
 
 
@@ -952,12 +953,23 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             seq_rewards = [float(sum(r)) for r in rewards]
         else:
             seq_rewards = rewards
-        kept_indices = zero_variance_filter(
-            seq_rewards,
-            [group.uid] * len(seq_rewards),
-            num_loss_tokens=[sum(mask) for mask in group.generator_output["loss_masks"]],
-            tol=self.cfg.trainer.algorithm.zero_variance_filter_tol,
-        )
+        num_loss_tokens = [sum(mask) for mask in group.generator_output["loss_masks"]]
+        components = group.generator_output.get("reward_components")
+        if components is not None and self.cfg.trainer.algorithm.advantage_estimator == "gdpo":
+            # With decoupled normalization a flat summed reward can still vary per channel.
+            kept_indices = zero_variance_filter_components(
+                components,
+                [group.uid] * len(seq_rewards),
+                num_loss_tokens=num_loss_tokens,
+                tol=self.cfg.trainer.algorithm.zero_variance_filter_tol,
+            )
+        else:
+            kept_indices = zero_variance_filter(
+                seq_rewards,
+                [group.uid] * len(seq_rewards),
+                num_loss_tokens=num_loss_tokens,
+                tol=self.cfg.trainer.algorithm.zero_variance_filter_tol,
+            )
         return len(kept_indices) > 0
 
     async def _collect_generation_mini_batch(

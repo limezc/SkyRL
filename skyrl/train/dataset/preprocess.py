@@ -448,6 +448,16 @@ def rows_to_training_input(rows: Mapping[str, Any], collation: RowCollation) -> 
         ), "expected non-null rollout logprobs tensor when off_policy_correction is enabled"
         assert rollout_logprobs.shape == loss_mask.shape, "Logprobs should look like responses"
 
+    reward_components = rows.get("reward_components")
+    reward_components_tensor = None
+    reward_component_names = None
+    if reward_components:
+        reward_component_names = sorted(reward_components[0])
+        reward_components_tensor = torch.tensor(
+            [[c[name] for name in reward_component_names] for c in reward_components],
+            dtype=torch.float32,
+        )
+
     training_input = TrainingInputBatch(
         {
             "sequences": sequences,  # Full trajectories (padded and concatenated prompts and responses)
@@ -461,9 +471,12 @@ def rows_to_training_input(rows: Mapping[str, Any], collation: RowCollation) -> 
             SAMPLE_SUPPORT_FIELD: rollout_sample_support,
             "pixel_values": pixel_values,
             "image_grid_thw": image_grid_thw,
+            "reward_components": reward_components_tensor,
         },
     )
     training_input.metadata = {}
+    if reward_component_names is not None:
+        training_input.metadata["reward_component_names"] = reward_component_names
     return training_input
 
 

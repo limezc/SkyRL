@@ -913,6 +913,124 @@ async def test_generate_batched(mock_make, mock_tokenizer, mock_llm, mock_env, g
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batched", [True, False])
+@patch("skyrl_gym.make")
+async def test_generate_forwards_reward_components(
+    mock_make, mock_tokenizer, mock_llm, mock_env, generator_cfg, mock_env_cfg, batched
+):
+    generator_cfg.batched = batched
+    mock_make.return_value = mock_env
+    mock_env.init.return_value = ([{"role": "user", "content": "Initial input"}], {})
+    components = {"correct": 1.0, "format": 0.0}
+    mock_env.step.side_effect = lambda x: BaseTextEnvStepOutput(
+        observations=[], reward=1.0, done=True, metadata={}, reward_components=components
+    )
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=generator_cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=mock_tokenizer,
+    )
+    generator.base_conversation_token_ids = []
+
+    prompts = [[{"role": "user", "content": "What is 3 + 5?"}]] * 2
+    input_batch: GeneratorInput = {
+        "prompts": prompts,
+        "env_extras": [{"answer": "8"}] * 2,
+        "env_classes": [mock_env_cfg.env_class] * 2,
+    }
+
+    output = await generator.generate(input_batch)
+    assert output["reward_components"] == [components, components]
+
+
+@pytest.mark.asyncio
+@patch("skyrl_gym.make")
+async def test_generate_batched_rejects_mixed_reward_components(
+    mock_make, mock_tokenizer, mock_llm, mock_env, generator_cfg, mock_env_cfg
+):
+    with_components = MagicMock()
+    with_components.init.return_value = ([{"role": "user", "content": "Initial input"}], {})
+    with_components.step.side_effect = lambda x: BaseTextEnvStepOutput(
+        observations=[], reward=1.0, done=True, metadata={}, reward_components={"correct": 1.0}
+    )
+    without_components = MagicMock()
+    without_components.init.return_value = ([{"role": "user", "content": "Initial input"}], {})
+    without_components.step.side_effect = lambda x: BaseTextEnvStepOutput(
+        observations=[], reward=1.0, done=True, metadata={}
+    )
+    mock_make.side_effect = [with_components, without_components]
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=generator_cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=mock_tokenizer,
+    )
+    generator.base_conversation_token_ids = []
+
+    prompts = [[{"role": "user", "content": "What is 3 + 5?"}]] * 2
+    input_batch: GeneratorInput = {
+        "prompts": prompts,
+        "env_extras": [{"answer": "8"}] * 2,
+        "env_classes": [mock_env_cfg.env_class] * 2,
+    }
+
+    with pytest.raises(ValueError, match="reward_components"):
+        await generator.generate(input_batch)
+
+
+@pytest.mark.asyncio
+@patch("skyrl_gym.make")
+async def test_agent_loop_sums_reward_components_across_turns(
+    mock_make, mock_tokenizer, mock_llm, generator_cfg, mock_env_cfg
+):
+    class TwoStepComponentEnv(BaseTextEnv):
+        def __init__(self):
+            super().__init__()
+            self.turns = 0
+
+        def init(self, prompt):
+            return prompt, {}
+
+        def step(self, action):
+            self.turns += 1
+            if self.turns == 1:
+                return BaseTextEnvStepOutput(
+                    observations=[{"role": "user", "content": "obs1"}],
+                    reward=1.0,
+                    done=False,
+                    metadata={},
+                    reward_components={"correct": 1.0, "format": 0.0},
+                )
+            return BaseTextEnvStepOutput(
+                observations=[],
+                reward=1.0,
+                done=True,
+                metadata={},
+                reward_components={"correct": 0.0, "format": 1.0},
+            )
+
+    mock_make.return_value = TwoStepComponentEnv()
+    generator_cfg.batched = False
+    generator_cfg.max_turns = 2
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=generator_cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=mock_tokenizer,
+    )
+    generator.base_conversation_token_ids = []
+
+    out = await generator.agent_loop(
+        [{"role": "user", "content": "Q?"}], mock_env_cfg.env_class, {}, max_tokens=32, max_input_length=64
+    )
+    assert out.reward_components == {"correct": 1.0, "format": 1.0}
+
+
+@pytest.mark.asyncio
 @patch("skyrl_gym.make")
 async def test_generate_batched_metrics_use_truncated_responses(
     mock_make, mock_tokenizer, mock_llm, mock_env, generator_cfg, mock_env_cfg

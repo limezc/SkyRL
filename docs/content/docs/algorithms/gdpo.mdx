@@ -1,0 +1,62 @@
+---
+title: "GDPO"
+---
+
+<Callout type="info">
+GDPO is supported with the `fsdp` and `megatron` backends.
+</Callout>
+
+[GDPO](https://arxiv.org/abs/2601.05242) (Group reward-Decoupled Normalization Policy Optimization)
+is a GRPO-style advantage estimator for **multi-channel rewards**. GRPO normalizes the summed scalar
+reward within each prompt group, which lets a high-variance channel (e.g. correctness) drown out a
+low-variance channel (e.g. format). GDPO instead normalizes each reward channel separately within the
+group, then combines the per-channel advantages:
+
+1. Per channel `i` and prompt group `g`: `adv_i = (r_i - mean_g(r_i)) / (std_g(r_i) + eps)`.
+   Set `trainer.algorithm.grpo_norm_by_std=false` to skip the std division (Dr. GRPO style).
+2. Weighted combination: `adv = sum_i w_i * adv_i`, with weights from
+   `trainer.algorithm.gdpo.reward_weights` (default: all ones; unlisted channels get weight 1.0).
+3. Batch normalization: z-score the combined advantage across the batch
+   (`trainer.algorithm.gdpo.batch_normalize=true`, the default). Padding rows are excluded from the
+   batch statistics.
+
+With a single reward channel and `batch_normalize=false`, GDPO reduces exactly to GRPO.
+
+### Multi-channel rewards
+
+The environment must return `reward_components` — a `Dict[str, float]` with the same keys on every
+trajectory — alongside the scalar `reward` in its step output. The scalar reward should remain the
+sum of the channels so reward metrics and other estimators are unaffected.
+
+SkyRL ships a `gsm8k_multi_reward` environment with three channels: `correct` (answer matches the
+ground truth), `format` (response contains a `#### <answer>` suffix), and `length` (response within
+`extras.max_response_chars` characters, default 1024). Custom environments can emit any channels by
+adding `reward_components` to their `BaseTextEnvStepOutput`.
+
+### Launching a GDPO training run
+
+```bash
+uv run examples/train/gsm8k/gsm8k_dataset.py --output_dir $HOME/data/gsm8k
+bash examples/train/algorithms/gdpo/run_gdpo_gsm8k.sh
+```
+
+To weight channels unequally:
+
+```bash
+bash examples/train/algorithms/gdpo/run_gdpo_gsm8k.sh \
+  'trainer.algorithm.gdpo.reward_weights={correct: 1.0, format: 0.5, length: 0.25}'
+```
+
+### Interactions with other features
+
+- **Dynamic sampling**: with GDPO, a prompt group is filtered only when *every* channel has zero
+  variance within the group, so groups whose summed reward is flat but whose channels vary are kept.
+- **Policy losses**: GDPO only changes the advantage and composes with any `policy_loss_type`,
+  including sample support replay (SSR), which operates on the loss side.
+- **Rejected combinations** (validated at startup):
+  - `trainer.algorithm.advantage_batch_normalize=true` — GDPO already batch-normalizes; enabling
+    both would normalize twice.
+  - `trainer.algorithm.use_kl_in_reward=true` — the KL penalty is applied to the summed scalar
+    reward and never reaches the per-channel components. Use `use_kl_loss=true` instead.
+- **Step-wise trajectories** (`generator.step_wise_trajectories=true`) are supported: the last
+  step's components are used, mirroring how scalar rewards are handled.

@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional, TypedDict
+from typing import Any, Dict, List, NotRequired, Optional, TypedDict
 from skyrl_gym import Env
 from typing import Tuple
 
@@ -12,6 +12,9 @@ class BaseTextEnvStepOutput(TypedDict):
     done: bool
     metadata: Dict[str, Any]
     postprocessed_action: Optional[str] = None
+    # Optional per-channel reward breakdown (e.g. {"correct": 1.0, "format": 0.0}).
+    # Required by advantage estimators that normalize each channel separately (e.g. GDPO).
+    reward_components: NotRequired[Dict[str, float]]
 
 
 class BaseTextEnv(Env[ConversationType, str]):

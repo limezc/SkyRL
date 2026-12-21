@@ -1214,6 +1214,18 @@ class DPPOConfig(BaseConfig):
             raise ValueError("Invalid DPPO type")
 
 
+@dataclass
+class GDPOConfig(BaseConfig):
+    """GDPO parameters (https://arxiv.org/abs/2601.05242), used when ``advantage_estimator="gdpo"``."""
+
+    batch_normalize: bool = True
+    """Z-score the weighted sum of per-channel advantages over the training batch (sequence-level,
+    padding rows excluded), as in the paper. Keeps the advantage scale stable as channel weights vary."""
+    reward_weights: Optional[Dict[str, float]] = None
+    """Per-channel weights keyed by reward component name, e.g. ``{"correct": 1.0, "format": 0.5}``.
+    ``None`` weights every channel 1.0; unknown names raise."""
+
+
 # see https://docs.skyrl.ai/docs/algorithms/off_policy_correction for more details
 @dataclass
 class OffPolicyCorrectionConfig(BaseConfig):
@@ -1247,7 +1259,7 @@ class OffPolicyCorrectionConfig(BaseConfig):
 @dataclass
 class AlgorithmConfig(BaseConfig):
     advantage_estimator: str = "grpo"
-    """``"grpo"``, ``"gae"``, ``"rloo"``, ``"reinforce++"``, or custom via ``AdvantageEstimatorRegistry``."""
+    """``"grpo"``, ``"gdpo"``, ``"gae"``, ``"rloo"``, ``"reinforce++"``, or custom via ``AdvantageEstimatorRegistry``."""
     kl_ctrl: KLCtrlConfig = field(default_factory=KLCtrlConfig)
     """Only used when ``use_kl_in_reward=True`` (not applied when ``use_kl_loss=True``).
     Uses ``kl_loss_coef`` as the initial KL coefficient."""
@@ -1320,7 +1332,7 @@ class AlgorithmConfig(BaseConfig):
     - ``"token_mean_legacy"``: also accepted, retaining the previous ``"token_mean"`` behavior.
     """
     grpo_norm_by_std: bool = False
-    """Normalize advantages by the per-prompt reward standard deviation in GRPO.
+    """Normalize advantages by the per-prompt reward standard deviation in GRPO (and per channel in GDPO).
     ``False`` (the default) follows Dr. GRPO (https://arxiv.org/abs/2503.20783); set ``True`` for
     the original GRPO normalization."""
     zero_variance_filter: bool = False
@@ -1382,6 +1394,8 @@ class AlgorithmConfig(BaseConfig):
     """Only used when ``policy_loss_type="cispo"``."""
     dppo: DPPOConfig = field(default_factory=DPPOConfig)
     """Only used when ``policy_loss_type="dppo"``."""
+    gdpo: GDPOConfig = field(default_factory=GDPOConfig)
+    """Only used when ``advantage_estimator="gdpo"``."""
     max_seq_len: Optional[int] = None
     """Sequence-length normalization constant used for ``seq_mean_token_sum_norm`` loss reduction.
     Must be set explicitly for that reduction mode; otherwise can remain ``None``. This often

@@ -22,6 +22,7 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     compute_advantages_and_returns,
     compute_approx_kl,
     compute_gae_advantage_return,
+    compute_gdpo_outcome_advantage,
     compute_grpo_outcome_advantage,
     compute_maxrl_advantage,
     compute_reinforce_plus_plus_outcome_advantage,
@@ -31,6 +32,7 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     register_policy_loss,
 )
 from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
+from skyrl.train.config import AlgorithmConfig
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -210,6 +212,267 @@ def test_compute_grpo_outcome_advantage_norm_std_false():
     assert adv.shape == token_level_rewards.shape
     assert torch.allclose(adv, ret), "Advantages and returns should be equal with GRPO"
     assert torch.allclose(adv, expected, atol=1e-5), f"Expected {expected}, got {adv}"
+
+
+def _gdpo_config(batch_normalize=False, reward_weights=None):
+    cfg = AlgorithmConfig()
+    cfg.gdpo.batch_normalize = batch_normalize
+    cfg.gdpo.reward_weights = reward_weights
+    return cfg
+
+
+class TestComputeGDPOOutcomeAdvantage:
+    """GDPO: per-channel group normalization, weighted sum, optional batch normalization."""
+
+    @pytest.mark.parametrize("grpo_norm_by_std", [True, False])
+    def test_single_channel_matches_grpo(self, grpo_norm_by_std):
+        # One channel, no batch norm: GDPO must reduce exactly to GRPO on the summed reward.
+        token_level_rewards = torch.tensor(
+            [[0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 2.0], [0.0, 0.0, 0.0]]
+        )
+        response_mask = torch.ones_like(token_level_rewards)
+        index = np.array(["a", "a", "a", "b", "b"])
+        components = token_level_rewards.sum(dim=-1, keepdim=True)
+
+        adv, ret = compute_gdpo_outcome_advantage(
+            token_level_rewards=token_level_rewards,
+            response_mask=response_mask,
+            index=index,
+            grpo_norm_by_std=grpo_norm_by_std,
+            reward_components=components,
+            reward_component_names=["correct"],
+            config=_gdpo_config(batch_normalize=False),
+        )
+        grpo_adv, _ = compute_grpo_outcome_advantage(
+            token_level_rewards=token_level_rewards,
+            response_mask=response_mask,
+            index=index,
+            grpo_norm_by_std=grpo_norm_by_std,
+        )
+        assert torch.allclose(adv, grpo_adv, atol=1e-6)
+        assert torch.equal(adv, ret)
+
+    def test_zero_variance_channel_contributes_nothing(self):
+        # Channel "format" is constant within each group -> zero advantage contribution.
+        components = torch.tensor([[1.0, 1.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]])
+        index = np.array(["a", "a", "b", "b"])
+        response_mask = torch.ones(4, 2)
+        adv, _ = compute_gdpo_outcome_advantage(
+            token_level_rewards=components.sum(dim=-1, keepdim=True),
+            response_mask=response_mask,
+            index=index,
+            reward_components=components,
+            reward_component_names=["correct", "format"],
+            config=_gdpo_config(batch_normalize=False),
+        )
+        single, _ = compute_gdpo_outcome_advantage(
+            token_level_rewards=components[:, :1],
+            response_mask=response_mask,
+            index=index,
+            reward_components=components[:, :1],
+            reward_component_names=["correct"],
+            config=_gdpo_config(batch_normalize=False),
+        )
+        assert torch.allclose(adv, single, atol=1e-6)
+
+    def test_flat_sum_group_keeps_per_channel_signal(self):
+        # Group "a": summed rewards are flat (1, 1) so GRPO gives zero signal, but the
+        # individual channels vary. With unequal weights GDPO preserves that signal
+        # (equal weights would cancel these anti-correlated channels exactly).
+        components = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+        index = np.array(["a", "a"])
+        response_mask = torch.ones(2, 2)
+        summed = components.sum(dim=-1, keepdim=True)
+
+        grpo_adv, _ = compute_grpo_outcome_advantage(summed, response_mask, index)
+        assert torch.allclose(grpo_adv, torch.zeros_like(grpo_adv))
+
+        adv, _ = compute_gdpo_outcome_advantage(
+            token_level_rewards=summed,
+            response_mask=response_mask,
+            index=index,
+            reward_components=components,
+            reward_component_names=["correct", "format"],
+            config=_gdpo_config(batch_normalize=False, reward_weights={"correct": 1.0, "format": 0.5}),
+        )
+        assert not torch.allclose(adv, torch.zeros_like(adv))
+        # Row 0 leads on the heavier "correct" channel, row 1 on "format".
+        assert adv[0, 0] > 0 and adv[1, 0] < 0
+        assert torch.allclose(adv[0], -adv[1], atol=1e-6)
+
+    def test_weighted_combination(self):
+        components = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0]])
+        index = np.array(["a", "a", "b", "b"])
+        response_mask = torch.ones(4, 3)
+        weights = {"correct": 2.0, "format": 0.5}
+        adv, _ = compute_gdpo_outcome_advantage(
+            token_level_rewards=components.sum(dim=-1, keepdim=True),
+            response_mask=response_mask,
+            index=index,
+            reward_components=components,
+            reward_component_names=["correct", "format"],
+            config=_gdpo_config(batch_normalize=False, reward_weights=weights),
+        )
+        eps = 1e-6
+        std = torch.std(torch.tensor([1.0, 0.0]))
+        a0 = 2.0 * (0.5 / (std + eps)) + 0.5 * (-0.5 / (std + eps))
+        b0 = 2.0 * (0.5 / (std + eps)) + 0.5 * (0.5 / (std + eps))
+        expected = torch.tensor([a0, -a0, b0, -b0]).unsqueeze(-1) * response_mask
+        assert torch.allclose(adv, expected, atol=1e-6)
+
+    def test_batch_normalize_zscores_the_sum(self):
+        components = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0]])
+        index = np.array(["a", "a", "b", "b"])
+        response_mask = torch.ones(4, 3)
+        adv, _ = compute_gdpo_outcome_advantage(
+            token_level_rewards=components.sum(dim=-1, keepdim=True),
+            response_mask=response_mask,
+            index=index,
+            reward_components=components,
+            reward_component_names=["correct", "format"],
+            config=_gdpo_config(batch_normalize=True),
+        )
+        seq_adv = adv[:, 0]
+        assert torch.allclose(seq_adv.mean(), torch.tensor(0.0), atol=1e-5)
+        assert torch.allclose(seq_adv.std(), torch.tensor(1.0), atol=1e-3)
+
+    def test_batch_normalize_excludes_pad_rows(self):
+        components = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0]])
+        index = np.array(["a", "a", "b", "b"])
+        response_mask = torch.ones(4, 3)
+        kwargs = dict(
+            response_mask=response_mask,
+            index=index,
+            reward_components=components,
+            reward_component_names=["correct", "format"],
+            config=_gdpo_config(batch_normalize=True),
+        )
+        adv, _ = compute_gdpo_outcome_advantage(token_level_rewards=components.sum(dim=-1, keepdim=True), **kwargs)
+        # Append two padding rows (copies of row 0) flagged by real_sample_mask.
+        padded_components = torch.cat([components, components[:2]])
+        padded_index = np.array(["a", "a", "b", "b", "pad0", "pad1"])
+        real_sample_mask = torch.tensor([True, True, True, True, False, False])
+        adv_padded, _ = compute_gdpo_outcome_advantage(
+            token_level_rewards=padded_components.sum(dim=-1, keepdim=True),
+            response_mask=torch.ones(6, 3),
+            index=padded_index,
+            reward_components=padded_components,
+            reward_component_names=["correct", "format"],
+            real_sample_mask=real_sample_mask,
+            config=_gdpo_config(batch_normalize=True),
+        )
+        assert torch.allclose(adv_padded[:4], adv, atol=1e-6)
+
+    def test_single_real_row_skips_batch_norm(self):
+        # Batch std is undefined with one real row; the sum must pass through without NaN.
+        components = torch.tensor([[2.0, 1.0], [5.0, 5.0]])
+        real_sample_mask = torch.tensor([True, False])
+        adv, _ = compute_gdpo_outcome_advantage(
+            token_level_rewards=components.sum(dim=-1, keepdim=True),
+            response_mask=torch.ones(2, 2),
+            index=np.array(["a", "pad0"]),
+            reward_components=components,
+            reward_component_names=["correct", "format"],
+            real_sample_mask=real_sample_mask,
+            config=_gdpo_config(batch_normalize=True),
+        )
+        assert torch.isfinite(adv).all()
+
+    def test_singleton_group_uses_grpo_convention(self):
+        # A singleton group has mean 0 / std 1, so its advantage is the raw score / (1 + eps).
+        components = torch.tensor([[3.0]])
+        adv, _ = compute_gdpo_outcome_advantage(
+            token_level_rewards=components,
+            response_mask=torch.ones(1, 2),
+            index=np.array(["x"]),
+            reward_components=components,
+            reward_component_names=["c"],
+            config=_gdpo_config(batch_normalize=False),
+        )
+        assert torch.allclose(adv, torch.full((1, 2), 3.0 / (1.0 + 1e-6)), atol=1e-6)
+
+    def test_matches_reference_formula(self):
+        # Parity with the published GDPO reference (trl variant): per-channel group
+        # mean/std with eps 1e-4, weighted sum, then batch mean/std with eps 1e-4.
+        torch.manual_seed(0)
+        num_groups, group_size, num_channels = 3, 4, 3
+        components = torch.randint(0, 3, (num_groups * group_size, num_channels)).float()
+        weights = torch.tensor([1.0, 0.5, 2.0])
+        index = np.array([f"g{i // group_size}" for i in range(num_groups * group_size)])
+        eps = 1e-4
+
+        advs = []
+        for i in range(num_channels):
+            r = components[:, i]
+            mean = r.view(-1, group_size).mean(dim=1).repeat_interleave(group_size)
+            std = r.view(-1, group_size).std(dim=1).repeat_interleave(group_size)
+            advs.append((r - mean) / (std + eps))
+        pre_bn = (torch.stack(advs, dim=1) * weights).sum(dim=1)
+        expected = (pre_bn - pre_bn.mean()) / (pre_bn.std() + eps)
+
+        adv, _ = compute_gdpo_outcome_advantage(
+            token_level_rewards=components.sum(dim=-1, keepdim=True),
+            response_mask=torch.ones(num_groups * group_size, 2),
+            index=index,
+            epsilon=eps,
+            grpo_norm_by_std=True,
+            reward_components=components,
+            reward_component_names=["a", "b", "c"],
+            config=_gdpo_config(batch_normalize=True, reward_weights={"a": 1.0, "b": 0.5, "c": 2.0}),
+        )
+        assert torch.allclose(adv[:, 0], expected, atol=1e-5)
+
+    def test_response_mask_broadcast(self):
+        components = torch.tensor([[1.0], [0.0]])
+        response_mask = torch.tensor([[1.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
+        adv, ret = compute_gdpo_outcome_advantage(
+            token_level_rewards=components,
+            response_mask=response_mask,
+            index=np.array(["a", "a"]),
+            reward_components=components,
+            reward_component_names=["c"],
+            config=_gdpo_config(batch_normalize=False),
+        )
+        assert torch.equal(adv, adv * response_mask)
+        assert torch.equal(adv, ret)
+
+    def test_unknown_weight_name_raises(self):
+        components = torch.tensor([[1.0], [0.0]])
+        with pytest.raises(ValueError, match="nope"):
+            compute_gdpo_outcome_advantage(
+                token_level_rewards=components,
+                response_mask=torch.ones(2, 1),
+                index=np.array(["a", "a"]),
+                reward_components=components,
+                reward_component_names=["correct"],
+                config=_gdpo_config(reward_weights={"nope": 1.0}),
+            )
+
+    def test_missing_components_raises(self):
+        with pytest.raises(ValueError, match="reward_components"):
+            compute_gdpo_outcome_advantage(
+                token_level_rewards=torch.ones(2, 1),
+                response_mask=torch.ones(2, 1),
+                index=np.array(["a", "a"]),
+                config=_gdpo_config(),
+            )
+
+    def test_registry_dispatch(self):
+        components = torch.tensor([[1.0], [0.0], [1.0], [0.0]])
+        index = np.array(["a", "a", "b", "b"])
+        response_mask = torch.ones(4, 1)
+        adv, _ = compute_advantages_and_returns(
+            token_level_rewards=components,
+            response_mask=response_mask,
+            index=index,
+            adv_estimator="gdpo",
+            config=_gdpo_config(batch_normalize=False),
+            grpo_norm_by_std=True,
+            reward_components=components,
+            reward_component_names=["correct"],
+        )
+        grpo_adv, _ = compute_grpo_outcome_advantage(components, response_mask, index, grpo_norm_by_std=True)
+        assert torch.allclose(adv, grpo_adv, atol=1e-6)
 
 
 def test_compute_maxrl_advantage():

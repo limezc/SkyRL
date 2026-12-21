@@ -41,7 +41,7 @@ from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import (
     sampler_ratio,
 )
 from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean, safe_exp_delta
-from skyrl.train.config import AlgorithmConfig
+from skyrl.train.config import AlgorithmConfig, GDPOConfig
 
 # Import cloudpickle for function serialization
 try:
@@ -416,6 +416,7 @@ class BaseFunctionRegistry:
 class AdvantageEstimator(StrEnum):
     GAE = "gae"
     GRPO = "grpo"
+    GDPO = "gdpo"
     RLOO = "rloo"
     REINFORCE_PP = "reinforce++"
     MAXRL = "maxrl"
@@ -442,6 +443,7 @@ class AdvantageEstimatorRegistry(BaseFunctionRegistry):
         ae_avail = set(cls.list_available())
         ae_types = {
             "grpo": [AdvantageEstimator.GRPO, compute_grpo_outcome_advantage],
+            "gdpo": [AdvantageEstimator.GDPO, compute_gdpo_outcome_advantage],
             "gae": [AdvantageEstimator.GAE, compute_gae_advantage_return],
             "rloo": [AdvantageEstimator.RLOO, compute_rloo_outcome_advantage],
             "reinforce++": [AdvantageEstimator.REINFORCE_PP, compute_reinforce_plus_plus_outcome_advantage],
@@ -1477,6 +1479,98 @@ def compute_grpo_outcome_advantage(
         scores = scores.unsqueeze(-1) * response_mask
 
     return scores, scores
+
+
+@register_advantage_estimator(AdvantageEstimator.GDPO)
+def compute_gdpo_outcome_advantage(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    epsilon: float = 1e-6,
+    grpo_norm_by_std: bool = True,
+    reward_components: Optional[torch.Tensor] = None,
+    reward_component_names: Optional[List[str]] = None,
+    real_sample_mask: Optional[torch.Tensor] = None,
+    config: Optional[AlgorithmConfig] = None,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Compute advantage for GDPO (https://arxiv.org/abs/2601.05242).
+
+    Each reward channel is normalized within its prompt group independently (as in GRPO), the
+    per-channel advantages are combined with a weighted sum, and the sum is optionally z-scored
+    over the training batch. Normalizing channels separately keeps a high-variance channel from
+    washing out the signal of low-variance channels when rewards are summed before normalization.
+
+    Expects:
+        - reward_components: Float[torch.Tensor, "batch_size num_components"], raw per-channel scores
+        - reward_component_names: list[str] naming the columns of reward_components
+        - real_sample_mask: Bool[torch.Tensor, "batch_size"], False for padding rows, which are
+          excluded from the batch normalization
+        - config.gdpo.reward_weights: optional per-channel weights keyed by component name (default 1.0)
+        - config.gdpo.batch_normalize: z-score the weighted sum over the batch (default True)
+
+    Returns advantages and returns broadcast over response tokens, as in GRPO.
+    """
+    if reward_components is None or not reward_component_names:
+        raise ValueError(
+            "advantage_estimator='gdpo' requires per-channel rewards: the environment must return "
+            "'reward_components' in its step output (e.g. environment.env_class=gsm8k_multi_reward)."
+        )
+    if reward_components.ndim != 2 or reward_components.shape[1] != len(reward_component_names):
+        raise ValueError(
+            f"reward_components must have shape (batch_size, num_components) matching "
+            f"reward_component_names={reward_component_names}, got shape {tuple(reward_components.shape)}"
+        )
+    gdpo_cfg = config.gdpo if config is not None else GDPOConfig()
+
+    with torch.no_grad():
+        bsz, num_components = reward_components.shape
+        device = reward_components.device
+        weights = torch.ones(num_components, device=device)
+        if gdpo_cfg.reward_weights:
+            unknown = set(gdpo_cfg.reward_weights) - set(reward_component_names)
+            if unknown:
+                raise ValueError(
+                    f"gdpo.reward_weights contains unknown reward component names {sorted(unknown)}; "
+                    f"available components: {reward_component_names}"
+                )
+            for j, name in enumerate(reward_component_names):
+                weights[j] = gdpo_cfg.reward_weights.get(name, 1.0)
+
+        pre_bn = torch.zeros(bsz, device=device)
+        for j in range(num_components):
+            scores = reward_components[:, j].clone()
+            id2score = defaultdict(list)
+            id2mean = {}
+            id2std = {}
+            for i in range(bsz):
+                id2score[index[i]].append(scores[i])
+            for idx in id2score:
+                if len(id2score[idx]) == 1:
+                    # Singleton groups have no relative signal; match the GRPO convention.
+                    id2mean[idx] = torch.tensor(0.0, device=device)
+                    id2std[idx] = torch.tensor(1.0, device=device)
+                else:
+                    id2mean[idx] = torch.mean(torch.stack(id2score[idx]))
+                    id2std[idx] = torch.std(torch.stack(id2score[idx]))
+            for i in range(bsz):
+                centered = scores[i] - id2mean[index[i]]
+                scores[i] = centered / (id2std[index[i]] + epsilon) if grpo_norm_by_std else centered
+            pre_bn += weights[j] * scores
+
+        if gdpo_cfg.batch_normalize:
+            keep = (
+                real_sample_mask if real_sample_mask is not None else torch.ones(bsz, dtype=torch.bool, device=device)
+            )
+            real = pre_bn[keep]
+            if real.numel() > 1:
+                pre_bn = (pre_bn - real.mean()) / (real.std() + epsilon)
+            # With a single real row the batch std is undefined; leave the sum unnormalized.
+
+        advantages = pre_bn.unsqueeze(-1) * response_mask
+
+    return advantages, advantages
 
 
 @register_advantage_estimator(AdvantageEstimator.MAXRL)

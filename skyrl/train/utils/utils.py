@@ -683,6 +683,20 @@ def validate_cfg(cfg: SkyRLTrainConfig):
         f"Must be one of {available_advantage_estimators}"
     )
 
+    if cfg.trainer.algorithm.advantage_estimator == "gdpo":
+        if cfg.trainer.algorithm.advantage_batch_normalize:
+            raise ValueError(
+                "advantage_estimator='gdpo' already batch-normalizes the combined advantage "
+                "(trainer.algorithm.gdpo.batch_normalize). Set advantage_batch_normalize=False to avoid "
+                "normalizing twice, or disable gdpo.batch_normalize if token-level normalization is intended."
+            )
+        if cfg.trainer.algorithm.use_kl_in_reward:
+            raise ValueError(
+                "advantage_estimator='gdpo' is incompatible with use_kl_in_reward=True: the KL penalty is "
+                "applied to the summed reward, which GDPO's per-channel normalization never sees. "
+                "Use use_kl_loss=True instead."
+            )
+
     # Step-wise training collapses each trajectory to a single scalar advantage that is broadcast
     # uniformly to every step's response tokens. This only makes sense for outcome-based estimators.
     # Temporal estimators (GAE, REINFORCE++) produce per-token advantages, which the broadcast
@@ -693,7 +707,7 @@ def validate_cfg(cfg: SkyRLTrainConfig):
             f"step_wise_trajectories=True. The step-wise branch collapses each trajectory to a single "
             f"scalar advantage, which discards the per-token temporal structure these estimators produce, "
             f"and the estimator only sees the last step's slice — there is no cross-step temporal "
-            f"connection. Use an outcome-based estimator (grpo, rloo, maxrl) or disable "
+            f"connection. Use an outcome-based estimator (grpo, gdpo, rloo, maxrl) or disable "
             f"step_wise_trajectories."
         )
     if cfg.generator.step_wise_trajectories and cfg.trainer.algorithm.loss_reduction == "token_mean_legacy":

@@ -262,6 +262,31 @@ def test_should_keep_group():
     assert keep(_trainer_with_tol(1e-6), _group([0.6667, 0.66670001], [[1], [1]])) is False
 
 
+def test_should_keep_group_gdpo_components():
+    keep = FullyAsyncRayPPOTrainer._should_keep_group
+    trainer = SimpleNamespace(
+        cfg=SimpleNamespace(
+            trainer=SimpleNamespace(algorithm=SimpleNamespace(zero_variance_filter_tol=0.0, advantage_estimator="gdpo"))
+        )
+    )
+
+    def group(rewards, components):
+        return GeneratedOutputGroup(
+            generator_output={
+                "rewards": rewards,
+                "loss_masks": [[1]] * len(rewards),
+                "reward_components": components,
+            },
+            uid="u",
+            global_step_when_scheduled=0,
+        )
+
+    # Summed reward is flat but channels vary -> keep under GDPO.
+    assert keep(trainer, group([1.0, 1.0], [{"correct": 1.0, "format": 0.0}, {"correct": 0.0, "format": 1.0}])) is True
+    # Every channel flat -> drop.
+    assert keep(trainer, group([1.0, 1.0], [{"correct": 1.0}, {"correct": 1.0}])) is False
+
+
 def test_reprefix_metrics():
     """generate/X -> generate_<suffix>/X, preserving the leading namespace for tracker grouping."""
     reprefix = FullyAsyncRayPPOTrainer._reprefix_metrics

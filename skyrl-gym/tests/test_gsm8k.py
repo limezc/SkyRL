@@ -2,6 +2,8 @@ import skyrl_gym
 import pytest
 from omegaconf import DictConfig
 
+from skyrl_gym.envs.gsm8k.utils import compute_score_components
+
 
 @pytest.mark.parametrize(
     "output, ground_truth, expected",
@@ -21,3 +23,49 @@ def test_compute_score(output, ground_truth, expected):
     # Skip init() since it's not used in this test
     step_output = env.step(output)
     assert step_output["reward"] == expected
+
+
+@pytest.mark.parametrize(
+    "output, ground_truth, expected",
+    [
+        ("The answer is #### 42", "42", {"correct": 1.0, "format": 1.0, "length": 1.0}),
+        ("The answer is #### 42", "43", {"correct": 0.0, "format": 1.0, "length": 1.0}),
+        ("The answer is 42", "42", {"correct": 0.0, "format": 0.0, "length": 1.0}),
+    ],
+)
+def test_compute_score_components(output, ground_truth, expected):
+    assert compute_score_components(output, ground_truth) == expected
+
+
+def test_compute_score_components_length_budget():
+    long_output = "x" * 2000 + " #### 42"
+    components = compute_score_components(long_output, "42", max_response_chars=1024)
+    assert components == {"correct": 1.0, "format": 1.0, "length": 0.0}
+
+
+def test_gsm8k_multi_reward_env():
+    env = skyrl_gym.make(
+        "gsm8k_multi_reward",
+        env_config=DictConfig({"env_class": "gsm8k_multi_reward"}),
+        extras={"reward_spec": {"method": "rule", "ground_truth": "42"}},
+    )
+    step_output = env.step("The answer is #### 42")
+    assert step_output["done"] is True
+    assert step_output["reward_components"] == {"correct": 1.0, "format": 1.0, "length": 1.0}
+    # The scalar reward stays the sum of the channels, so GRPO-style estimators are unaffected.
+    assert step_output["reward"] == sum(step_output["reward_components"].values())
+
+    step_output = env.step("no formatted answer")
+    assert step_output["reward_components"]["correct"] == 0.0
+    assert step_output["reward_components"]["format"] == 0.0
+    assert step_output["reward"] == 1.0  # only the length channel fires
+
+
+def test_gsm8k_multi_reward_env_max_response_chars():
+    env = skyrl_gym.make(
+        "gsm8k_multi_reward",
+        env_config=DictConfig({"env_class": "gsm8k_multi_reward"}),
+        extras={"reward_spec": {"ground_truth": "42"}, "max_response_chars": 10},
+    )
+    step_output = env.step("The answer is #### 42")
+    assert step_output["reward_components"]["length"] == 0.0

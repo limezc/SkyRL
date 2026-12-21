@@ -65,6 +65,10 @@ class GeneratorOutput(TypedDict):
     rollout_metrics: Optional[Dict[str, Any]]
     rollout_logprobs: Optional[List[List[float]]]
     trajectory_ids: Optional[List[TrajectoryID]]
+    # Per-row raw reward components (one dict per row, e.g. {"correct": 1.0, "format": 0.0}),
+    # present only when the environment reports them. Used by advantage estimators that
+    # normalize each channel separately (e.g. GDPO). All rows must share the same keys.
+    reward_components: Optional[List[Dict[str, float]]]
     # Wall-clock generation time (seconds) for each trajectory, with one entry per
     # trajectory in the input batch (i.e. per ``agent_loop`` call). Used by the fully
     # async trainer to compute per-group / intra-group completion-time metrics.

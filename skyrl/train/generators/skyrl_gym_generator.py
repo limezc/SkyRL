@@ -44,9 +44,11 @@ from skyrl.train.generators.base import (
 from skyrl.train.generators.utils import (
     apply_overlong_filtering,
     build_vllm_cache_salt,
+    collate_reward_components,
     get_custom_chat_template,
     get_generation_prompt_ids,
     get_rollout_metrics,
+    sum_reward_components,
 )
 from skyrl_gym.envs.base_text_env import BaseTextEnvStepOutput
 
@@ -72,6 +74,9 @@ class TrajectoryOutput:
     # Wall-clock seconds spent in each phase. "llm" is time in inference-engine calls, "env" is
     # time in env.step. Field is None if any loop did not record a split.
     time_splits: Optional[Dict[str, float]] = None
+    # Raw per-channel rewards for this trajectory (summed over turns when multi-turn), present
+    # only when the environment reports them. Used by estimators like GDPO.
+    reward_components: Optional[Dict[str, float]] = None
 
 
 @dataclass
@@ -429,6 +434,7 @@ class SkyRLGymGenerator(GeneratorInterface):
 
             # Accumulate per-step rewards. Format: (reward, response_end_token_idx)
             per_step_rewards: List[Tuple[float, Optional[int]]] = []
+            per_step_reward_components: List[Optional[Dict[str, float]]] = []
             final_observation_token_count = 0
 
             is_step_wise = self.generator_cfg.step_wise_trajectories
@@ -541,6 +547,7 @@ class SkyRLGymGenerator(GeneratorInterface):
                 time_splits["env"] += time.monotonic() - env_step_start_time
                 new_obs = env_step_output["observations"]
                 step_reward: float = env_step_output["reward"]
+                step_reward_components = env_step_output.get("reward_components")
                 agent_loop_state.done = env_step_output["done"]
 
                 if env_step_output.get("postprocessed_action", None) is not None:
@@ -590,6 +597,7 @@ class SkyRLGymGenerator(GeneratorInterface):
                         stop_reason=stop_reason,
                         env_metrics=env.get_metrics() if agent_loop_state.done else {},
                         rollout_sample_support=turn_sample_support,
+                        reward_components=step_reward_components,
                     )
                     agent_loop_output.step_outputs.append(per_step_output)
 
@@ -626,6 +634,7 @@ class SkyRLGymGenerator(GeneratorInterface):
                 final_observation_token_count = len(turn_output.obs_ids)
 
                 per_step_rewards.append((step_reward, agent_loop_state.response_end_idx))
+                per_step_reward_components.append(step_reward_components)
 
             # Get environment-specific metrics after the episode is done
             env_metrics = env.get_metrics()
@@ -710,6 +719,15 @@ class SkyRLGymGenerator(GeneratorInterface):
             else:
                 reward_out = self._build_per_token_rewards(per_step_rewards, response_ids, appended_eos_token)
 
+                reward_components_out = None
+                if any(c is not None for c in per_step_reward_components):
+                    if not all(c is not None for c in per_step_reward_components):
+                        raise ValueError(
+                            "the environment must return reward_components on every step or on none, "
+                            "but this trajectory mixed both"
+                        )
+                    reward_components_out = sum_reward_components(per_step_reward_components)
+
                 agent_loop_output = TrajectoryOutput(
                     response_ids=response_ids,
                     reward=reward_out,
@@ -720,6 +738,7 @@ class SkyRLGymGenerator(GeneratorInterface):
                     env_metrics=env_metrics,
                     rollout_expert_indices=rollout_expert_indices_out,
                     rollout_sample_support=rollout_sample_support_out,
+                    reward_components=reward_components_out,
                 )
 
             agent_loop_output = self._post_process_agent_loop_output(
@@ -922,6 +941,7 @@ class SkyRLGymGenerator(GeneratorInterface):
         rewards = []
         loss_masks = []
         env_metrics = []
+        reward_components: List[Optional[Dict[str, float]]] = []
         truncated_logprobs: Optional[List[List[float]]] = [] if logprobs is not None else None
         truncated_indices: Optional[List[RoutedExpertIndices]] = [] if raw_rollout_expert_indices is not None else None
         truncated_sample_support: Optional[List[CompactSampleSupport]] = (
@@ -933,6 +953,7 @@ class SkyRLGymGenerator(GeneratorInterface):
             env_step_output: BaseTextEnvStepOutput = await self._run_in_executor_if_available(env.step, output)
             reward = env_step_output["reward"]
             rewards.append(reward)
+            reward_components.append(env_step_output.get("reward_components"))
 
             if len(response) > max_tokens:
                 response = response[:max_tokens]
@@ -969,6 +990,7 @@ class SkyRLGymGenerator(GeneratorInterface):
             "rollout_logprobs": truncated_logprobs,
             "rollout_expert_indices": truncated_indices,
             "rollout_sample_support": truncated_sample_support,
+            "reward_components": collate_reward_components(reward_components),
         }
 
         return generator_output
@@ -1064,6 +1086,7 @@ class SkyRLGymGenerator(GeneratorInterface):
             out_env_classes = []
             out_trajectory_generation_times = []
             out_step_time_splits = []
+            reward_components = []
             for i, output in enumerate(all_outputs):
                 for j, step_output in enumerate(output.step_outputs):
                     responses.append(step_output.response_ids)
@@ -1075,6 +1098,7 @@ class SkyRLGymGenerator(GeneratorInterface):
                     is_last_step.append(j == len(output.step_outputs) - 1)
                     out_trajectory_ids.append(trajectory_ids[i])
                     out_env_classes.append(env_classes[i])
+                    reward_components.append(step_output.reward_components)
                     # For trajectory completion per turn we just use the trajectory level times
                     out_trajectory_generation_times.append(getattr(output, "e2e_time", None))
                     out_step_time_splits.append(getattr(output, "time_splits", None))
@@ -1090,6 +1114,7 @@ class SkyRLGymGenerator(GeneratorInterface):
             loss_masks = [output.loss_mask for output in all_outputs]
             prompt_token_ids = [output.prompt_ids for output in all_outputs]
             env_metrics = [output.env_metrics for output in all_outputs]
+            reward_components = [output.reward_components for output in all_outputs]
             is_last_step = None
             out_trajectory_ids = None
             # One time per trajectory, already aligned 1:1 with responses (None if not all recorded).
@@ -1155,6 +1180,11 @@ class SkyRLGymGenerator(GeneratorInterface):
         if self.generator_cfg.zero_reward_on_non_stop:
             # set reward to 0 if the stop reason is not "stop"
             rewards = self._zero_reward_if_not_stop(rewards, stop_reasons)
+            if reward_components is not None:
+                reward_components = [
+                    {k: 0.0 for k in c} if (c is not None and stop_reason != "stop") else c
+                    for c, stop_reason in zip(reward_components, stop_reasons)
+                ]
 
         if self.generator_cfg.apply_overlong_filtering:
             # set loss mask to 0 if the stop reason is not "stop"
@@ -1176,6 +1206,7 @@ class SkyRLGymGenerator(GeneratorInterface):
             "rollout_sample_support": rollout_sample_support,
             "is_last_step": is_last_step,
             "env_metrics": env_metrics,
+            "reward_components": collate_reward_components(reward_components),
         }
         if has_vision_features:
             generator_output["pixel_values"] = pixel_values
