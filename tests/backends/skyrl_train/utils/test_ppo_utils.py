@@ -320,6 +320,43 @@ class TestComputeGDPOOutcomeAdvantage:
         expected = torch.tensor([a0, -a0, b0, -b0]).unsqueeze(-1) * response_mask
         assert torch.allclose(adv, expected, atol=1e-6)
 
+    def test_uneven_group_sizes(self):
+        # Groups of size 3 and 2: each channel uses its own group's mean and unbiased std.
+        components = torch.tensor(
+            [
+                [1.0, 0.0],
+                [2.0, 0.0],
+                [3.0, 0.0],
+                [0.0, 1.0],
+                [2.0, 3.0],
+            ]
+        )
+        index = np.array(["a", "a", "a", "b", "b"])
+        response_mask = torch.ones(5, 2)
+        adv, _ = compute_gdpo_outcome_advantage(
+            token_level_rewards=components.sum(dim=-1, keepdim=True),
+            response_mask=response_mask,
+            index=index,
+            grpo_norm_by_std=True,
+            reward_components=components,
+            reward_component_names=["correct", "format"],
+            config=_gdpo_config(batch_normalize=False),
+        )
+        eps = 1e-6
+        # Group a: correct mean 2 / std 1; format flat -> 0. Group b: both mean 1 / std sqrt(2).
+        std_b = torch.std(torch.tensor([0.0, 2.0]))
+        expected_scalars = torch.tensor(
+            [
+                (1.0 - 2.0) / (1.0 + eps),
+                0.0,
+                (3.0 - 2.0) / (1.0 + eps),
+                (0.0 - 1.0) / (std_b + eps) + (1.0 - 2.0) / (std_b + eps),
+                (2.0 - 1.0) / (std_b + eps) + (3.0 - 2.0) / (std_b + eps),
+            ]
+        )
+        expected = expected_scalars.unsqueeze(-1) * response_mask
+        assert torch.allclose(adv, expected, atol=1e-6)
+
     def test_batch_normalize_zscores_the_sum(self):
         components = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0]])
         index = np.array(["a", "a", "b", "b"])

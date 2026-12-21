@@ -291,6 +291,79 @@ def test_calc_advantages_and_returns_step_wise_broadcast(dummy_config):
     assert torch.allclose(data["returns"], expected_advantages)
 
 
+def test_calc_advantages_and_returns_step_wise_gdpo(dummy_config):
+    """Step-wise GDPO uses the last step's per-channel rewards and broadcasts the combined
+    scalar advantage to every step of the owning trajectory."""
+    dummy_config.generator.step_wise_trajectories = True
+    dummy_config.trainer.algorithm.advantage_estimator = "gdpo"
+    dummy_config.trainer.algorithm.grpo_norm_by_std = False
+    dummy_config.trainer.algorithm.gdpo.batch_normalize = False
+    dummy_config.trainer.algorithm.gdpo.reward_weights = {"correct": 1.0, "format": 0.0}
+
+    trainer = RayPPOTrainer(
+        cfg=dummy_config,
+        tracker=None,
+        tokenizer=None,
+        train_dataset=DummyDataset(),
+        eval_dataset=DummyDataset(),
+        inference_engine_client=None,
+        generator=dummy_generator,
+    )
+
+    # Same layout as the GRPO broadcast test: trajectories A and B, two steps each.
+    batch_size, seqlen = 4, 6
+    response_mask = torch.tensor(
+        [
+            [0, 0, 1, 1, 1, 1],
+            [0, 0, 0, 0, 0, 1],
+            [0, 0, 0, 1, 1, 1],
+            [0, 0, 0, 0, 1, 1],
+        ],
+        dtype=torch.int32,
+    )
+    # Summed rewards are flat (2.0 for both trajectories), so GRPO on the sum would give
+    # zero signal; the "correct" channel still separates them.
+    rewards = torch.zeros(batch_size, seqlen)
+    rewards[1, -1] = 2.0
+    rewards[3, -1] = 2.0
+    # Channels [correct, format]; only last-step rows (1, 3) feed the estimator.
+    reward_components = torch.tensor([[0.0, 0.0], [2.0, 0.0], [0.0, 0.0], [0.0, 2.0]])
+    is_last_step = [False, True, False, True]
+
+    data = TrainingInputBatch(
+        {
+            "sequences": torch.zeros(batch_size, seqlen, dtype=torch.long),
+            "attention_mask": torch.ones(batch_size, seqlen, dtype=torch.int32),
+            "loss_mask": response_mask.clone(),
+            "response_mask": response_mask,
+            "rewards": rewards,
+            "values": torch.zeros(batch_size, seqlen),
+            "reward_components": reward_components,
+        },
+    )
+    data.metadata = {
+        "uids": np.array(["grp0", "grp0", "grp0", "grp0"]),
+        "response_length": seqlen,
+        "avg_response_length": (4 + 1 + 3 + 2) / 4,
+        "is_last_step": is_last_step,
+        "reward_component_names": ["correct", "format"],
+    }
+
+    data = trainer.compute_advantages_and_returns(data)
+
+    # "correct" group mean = 1.0 -> A +1.0, B -1.0 (no std norm); "format" is weighted 0.
+    expected_advantages = torch.tensor(
+        [
+            [0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, -1.0, -1.0, -1.0],
+            [0.0, 0.0, 0.0, 0.0, -1.0, -1.0],
+        ]
+    )
+    assert torch.allclose(data["advantages"], expected_advantages)
+    assert torch.allclose(data["returns"], expected_advantages)
+
+
 def test_flush_pending_metrics_logs_and_clears(dummy_config):
     """Metrics accumulated for an in-flight step are flushed to the tracker."""
     trainer = RayPPOTrainer(

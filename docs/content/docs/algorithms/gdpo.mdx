@@ -31,7 +31,9 @@ sum of the channels so reward metrics and other estimators are unaffected.
 SkyRL ships a `gsm8k_multi_reward` environment with three channels: `correct` (answer matches the
 ground truth), `format` (response contains a `#### <answer>` suffix), and `length` (response within
 `extras.max_response_chars` characters, default 1024). Custom environments can emit any channels by
-adding `reward_components` to their `BaseTextEnvStepOutput`.
+adding `reward_components` to their `BaseTextEnvStepOutput`. Channel values must be finite: NaN/inf
+propagates through the group mean/std into the advantages, the same convention as scalar GRPO
+rewards.
 
 ### Launching a GDPO training run
 

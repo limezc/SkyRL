@@ -7,6 +7,8 @@ uv run --isolated --extra dev pytest tests/train/test_generator_postprocess.py
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from skyrl.train.config import SkyRLTrainConfig
 from skyrl.train.generators.base import GeneratorOutput
 from skyrl.train.trainer import RayPPOTrainer
@@ -211,3 +213,71 @@ def test_postprocess_metrics_over_superset():
         ["u1"],
     )
     assert trainer.all_metrics["reward/avg_raw_reward"] == 1.0
+
+
+def _make_trainer(config):
+    return RayPPOTrainer(
+        cfg=config,
+        tracker=None,
+        tokenizer=None,
+        train_dataset=DummyDataset(),
+        eval_dataset=None,
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+
+
+def test_gdpo_requires_reward_components():
+    """GDPO fails closed when the environment reports no per-channel rewards."""
+    config = create_config(1)
+    config.trainer.algorithm.advantage_estimator = "gdpo"
+    trainer = _make_trainer(config)
+
+    generator_output: GeneratorOutput = {
+        "prompt_token_ids": [[1, 2]],
+        "response_ids": [[3, 4, 5]],
+        "rewards": [1.0],
+        "loss_masks": [[1, 1, 1]],
+        "stop_reasons": ["stop"],
+        "rollout_metrics": None,
+    }
+    with pytest.raises(ValueError, match="reward_components"):
+        trainer.postprocess_generator_output(generator_output, ["uid1"])
+
+    # Other estimators are unaffected by missing components.
+    config.trainer.algorithm.advantage_estimator = "grpo"
+    result, _ = _make_trainer(config).postprocess_generator_output(generator_output, ["uid1"])
+    assert result["rewards"] == [[0.0, 0.0, 1.0]]
+
+
+def test_gdpo_per_channel_metrics():
+    """Per-channel reward metrics are reported alongside the summed-reward metrics."""
+    config = create_config(2)
+    config.trainer.algorithm.advantage_estimator = "gdpo"
+    trainer = _make_trainer(config)
+
+    generator_output: GeneratorOutput = {
+        "prompt_token_ids": [[1], [2]],
+        "response_ids": [[3, 4], [5, 6]],
+        "rewards": [1.0, 1.0],
+        "loss_masks": [[1, 1], [1, 1]],
+        "stop_reasons": ["stop", "stop"],
+        "rollout_metrics": None,
+        "reward_components": [
+            {"correct": 1.0, "format": -1.0},
+            {"correct": 0.0, "format": 1.0},
+        ],
+    }
+    trainer.all_metrics = {}
+    result, _ = trainer.postprocess_generator_output(generator_output, ["u1", "u2"])
+
+    assert result["rewards"] == [[0.0, 1.0], [0.0, 1.0]]
+    # Summed-reward metrics see both trajectories at reward 1.0.
+    assert trainer.all_metrics["reward/avg_raw_reward"] == 1.0
+    # Each channel fires on exactly one of the two trajectories. mean_positive_reward is the
+    # mean of max(reward, 0) over all rows, so the negative format value is clipped to 0.
+    for name in ("correct", "format"):
+        assert trainer.all_metrics[f"reward/{name}/avg_pass_at_1"] == 0.5
+        assert trainer.all_metrics[f"reward/{name}/mean_positive_reward"] == 0.5
+    assert trainer.all_metrics["reward/correct/avg_raw_reward"] == 0.5
+    assert trainer.all_metrics["reward/format/avg_raw_reward"] == 0.0

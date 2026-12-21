@@ -946,6 +946,55 @@ async def test_generate_forwards_reward_components(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop_reason", ["stop", "length"])
+@patch("skyrl_gym.make")
+async def test_zero_reward_on_non_stop_zeroes_components(
+    mock_make, mock_tokenizer, mock_llm, mock_env, generator_cfg, mock_env_cfg, stop_reason
+):
+    generator_cfg.batched = False
+    generator_cfg.zero_reward_on_non_stop = True
+    mock_make.return_value = mock_env
+    mock_env.init.return_value = ([{"role": "user", "content": "Initial input"}], {})
+    components = {"correct": 1.0, "format": 0.5}
+    mock_env.step.side_effect = lambda x: BaseTextEnvStepOutput(
+        observations=[], reward=1.5, done=True, metadata={}, reward_components=components
+    )
+
+    async def generate_with_stop_reason(input_batch, model=None):
+        return {
+            "responses": ["mocked output"],
+            "stop_reasons": [stop_reason],
+            "response_logprobs": [[0.1] * len(MOCK_LLM_OUTPUT_IDS)],
+            "response_ids": [MOCK_LLM_OUTPUT_IDS.copy()],
+        }
+
+    mock_llm.generate = AsyncMock(side_effect=generate_with_stop_reason)
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=generator_cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=mock_tokenizer,
+    )
+    generator.base_conversation_token_ids = []
+
+    input_batch: GeneratorInput = {
+        "prompts": [[{"role": "user", "content": "What is 3 + 5?"}]],
+        "env_extras": [{"answer": "8"}],
+        "env_classes": [mock_env_cfg.env_class],
+    }
+
+    output = await generator.generate(input_batch)
+    assert output["stop_reasons"] == [stop_reason]
+    if stop_reason == "stop":
+        assert sum(output["rewards"][0]) == 1.5
+        assert output["reward_components"] == [components]
+    else:
+        assert all(r == 0.0 for r in output["rewards"][0])
+        assert output["reward_components"] == [{"correct": 0.0, "format": 0.0}]
+
+
+@pytest.mark.asyncio
 @patch("skyrl_gym.make")
 async def test_generate_batched_rejects_mixed_reward_components(
     mock_make, mock_tokenizer, mock_llm, mock_env, generator_cfg, mock_env_cfg

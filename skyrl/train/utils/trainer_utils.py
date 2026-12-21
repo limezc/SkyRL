@@ -688,6 +688,8 @@ def zero_variance_filter_components(
     With decoupled per-channel normalization (e.g. GDPO), a group whose summed reward is flat can
     still carry signal in individual channels, so filtering on the sum would drop trainable groups.
     """
+    if not reward_components:
+        return []
     names = sorted(reward_components[0])
     if not names:
         return list(range(len(uids)))

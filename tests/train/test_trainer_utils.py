@@ -759,6 +759,10 @@ def test_zero_variance_filter_components_respects_live_mask():
     assert zero_variance_filter_components(components, uids, num_loss_tokens=[2, 2, 0]) == []
 
 
+def test_zero_variance_filter_components_empty_input():
+    assert zero_variance_filter_components([], []) == []
+
+
 def test_validate_generator_output_reward_components_key_mismatch():
     generator_output = GeneratorOutput(
         prompt_token_ids=[[1], [2]],

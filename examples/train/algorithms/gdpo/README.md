@@ -29,7 +29,8 @@ environment, which exposes three channels:
 
 The scalar reward remains the sum of the channels, so reward metrics and GRPO-style estimators are
 unaffected. Custom environments can emit any channels by adding `reward_components` to their
-`BaseTextEnvStepOutput`.
+`BaseTextEnvStepOutput`. Channel values must be finite: NaN/inf propagates through the group
+mean/std into the advantages, the same convention as scalar GRPO rewards.
 
 ## Quick start
 
