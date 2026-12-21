@@ -11,6 +11,12 @@ from skyrl.backends.skyrl_train.patches.flash_mla.preload import (  # noqa: E402
 
 preload_flash_mla()
 
+# Must precede the first transformer_engine import, so TE finds the cuDNN wheel under
+# `uv run --with` (see the module docstring).
+from skyrl.backends.skyrl_train.patches.cudnn.preload import preload_cudnn  # noqa: E402
+
+preload_cudnn()
+
 # The pinned transformers has no Beam config; register SkyRL's so `AutoConfig` resolves
 # `model_type="beam"` in every SkyRL process (see the module docstring).
 from skyrl.backends.skyrl_train.patches.transformers.configuration_beam import (  # noqa: E402
