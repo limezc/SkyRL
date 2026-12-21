@@ -137,4 +137,20 @@ def _reference_worker(rank, world, init_file):
 def test_expert_parallel(worker, tmp_path):
     import torch.multiprocessing as mp
 
-    mp.spawn(worker, args=(len(COUNTS), str(tmp_path / "init")), nprocs=len(COUNTS))
+    mp.spawn(_run_and_exit, args=(worker, len(COUNTS), str(tmp_path / "init")), nprocs=len(COUNTS))
+
+
+def _run_and_exit(rank, worker, world, init_file):
+    """Runs ``worker``, then closes the process group and exits without interpreter finalization.
+
+    A gloo or autograd thread that takes the GIL during finalization aborts the process (SIGABRT), which
+    ``mp.spawn`` reports as a failure. An exception from ``worker`` still propagates before the exit.
+    """
+    import os
+
+    import torch.distributed as dist
+
+    worker(rank, world, init_file)
+    dist.barrier()
+    dist.destroy_process_group()
+    os._exit(0)
