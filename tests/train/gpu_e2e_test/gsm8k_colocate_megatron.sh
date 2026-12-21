@@ -9,9 +9,11 @@ PROJECT_NAME="gsm8k_ci_megatron"
 SCRIPT_DIR=$(dirname $(realpath $0))
 
 # TODO (sumanthrh): Thresholds are different for Megatron and FSDP because of differences in batch size/ step size. We should unify the settings
-# Thresholds: approximately 5% allowance from completed DPPO CI runs on Nov 6-9, 2026.
-EVAL_ACC_MIN_VALUE=0.56
-TRAIN_ACC_MIN_VALUE=0.56
+# Thresholds: approximately 5% allowance from completed DPPO CI runs on Nov 6-9, 2026. The accuracy floors are 0.53:
+# runs on Dec 11-20, 2026 gave eval/all/avg_score 0.542-0.629 and loss/avg_final_rewards 0.564-0.609 with no code
+# change on this path, and 0.56 failed on noise. Before training, eval/all/avg_score is about 0.46.
+EVAL_ACC_MIN_VALUE=0.53
+TRAIN_ACC_MIN_VALUE=0.53
 NUM_TOKENS_MAX_VALUE=660
 LOGPROBS_DIFF_MAX_VALUE=0.0165
 
