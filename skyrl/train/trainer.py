@@ -304,6 +304,29 @@ def start_model_groups(
     return policy_model, critic_model, ref_model, refs
 
 
+# ``TrainingInputBatch.metadata`` key: one bool per real (unpadded) row, True if the row was generated with the
+# weights the trainer holds now. The fully async trainer sets it.
+ON_CURRENT_WEIGHTS = "on_current_weights"
+
+
+def _current_weights_mismatch_metrics(
+    training_input: TrainingInputBatch, action_log_probs: torch.Tensor, on_current: List[bool]
+) -> Dict[str, int]:
+    """Bit mismatches between rollout and trainer logprobs, over the trained tokens of rows generated with the
+    current weights only. Rows generated with older weights cannot match, because the weights differ."""
+    rows = training_input["loss_mask"].shape[0]
+    current = torch.zeros(rows, dtype=torch.bool)
+    current[: len(on_current)] = torch.tensor(on_current, dtype=torch.bool)
+    trained = (training_input["loss_mask"] > 0) & current.to(training_input["loss_mask"].device)[:, None]
+    rollout_lp = training_input["rollout_logprobs"][trained].float()
+    return {
+        "policy/rollout_train_logprobs_bit_mismatches_current_weights": count_bit_mismatches(
+            rollout_lp, action_log_probs[trained].float()
+        ),
+        "policy/rollout_train_logprobs_num_tokens_current_weights": rollout_lp.numel(),
+    }
+
+
 class RayPPOTrainer:
     def __init__(
         self,
@@ -1493,6 +1516,11 @@ class RayPPOTrainer:
                         "policy/rollout_train_logprobs_num_tokens": rollout_lp.numel(),
                     }
                 )
+                on_current = training_input.metadata.get(ON_CURRENT_WEIGHTS)
+                if on_current is not None:
+                    self.all_metrics.update(
+                        _current_weights_mismatch_metrics(training_input, action_log_probs, on_current)
+                    )
         return training_input
 
     def apply_reward_kl_penalty(

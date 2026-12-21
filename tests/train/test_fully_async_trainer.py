@@ -403,3 +403,44 @@ def test_subclass_hooks_run_in_order_around_the_step(monkeypatch):
     # Each step logs the groups still generating at its weight sync.
     logged = [c.args[0] for c in trainer.tracker.log.call_args_list]
     assert sum("async/groups_in_flight_at_weight_sync" in payload for payload in logged) == 2
+
+
+def test_generated_on_current_weights():
+    on_current = FullyAsyncRayPPOTrainer._generated_on_current_weights
+
+    def group(start, end):
+        return GeneratedOutputGroup(
+            generator_output={},
+            uid="u",
+            global_step_when_scheduled=0,
+            weight_version_at_start=start,
+            weight_version_at_end=end,
+        )
+
+    assert on_current(group(3, 3), 3) is True
+    # Generated with the previous weights.
+    assert on_current(group(2, 2), 3) is False
+    # Paused across a weight sync and resumed with the new weights.
+    assert on_current(group(2, 3), 3) is False
+    # A client without a weight version.
+    assert on_current(group(None, None), None) is False
+
+
+def test_current_weights_mismatch_metrics_count_only_current_rows():
+    import torch
+
+    from skyrl.backends.skyrl_train.training_batch import TrainingInputBatch
+    from skyrl.train.trainer import _current_weights_mismatch_metrics
+
+    rollout = torch.tensor([[-1.0, -2.0], [-1.0, -2.0], [-1.0, -2.0]])
+    train = torch.tensor([[-1.0, -2.5], [-1.0, -2.0], [-9.0, -9.0]])
+    # The third row is padding: it has no entry in the per-row list and counts as not current.
+    batch = TrainingInputBatch(
+        {"loss_mask": torch.tensor([[1, 1], [1, 0], [1, 1]]), "rollout_logprobs": rollout, "sequences": rollout}
+    )
+    metrics = _current_weights_mismatch_metrics(batch, train, [True, True])
+    assert metrics["policy/rollout_train_logprobs_bit_mismatches_current_weights"] == 1
+    assert metrics["policy/rollout_train_logprobs_num_tokens_current_weights"] == 3
+    metrics = _current_weights_mismatch_metrics(batch, train, [False, True])
+    assert metrics["policy/rollout_train_logprobs_bit_mismatches_current_weights"] == 0
+    assert metrics["policy/rollout_train_logprobs_num_tokens_current_weights"] == 1

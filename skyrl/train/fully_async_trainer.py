@@ -50,7 +50,7 @@ from skyrl.train.generators.utils import (
     get_metrics_from_generator_output,
     prepare_generator_input,
 )
-from skyrl.train.trainer import RayPPOTrainer
+from skyrl.train.trainer import ON_CURRENT_WEIGHTS, RayPPOTrainer
 from skyrl.train.utils import Timer
 from skyrl.train.utils.async_utils import BackgroundFailure, cancel_background_tasks
 from skyrl.train.utils.callbacks import CallbackInput
@@ -86,6 +86,12 @@ class GeneratedOutputGroup:
             group, one per trajectory (parallel to ``generator_output["response_ids"]``). Retained so
             the trajectory logger can render prompt + response, mirroring the synchronous trainer which
             logs ``generator_input["prompts"]``. None if not captured.
+
+        weight_version_at_start (Optional[int]): The inference client's weight version when the group started
+            generating. None if the client has no weight version.
+
+        weight_version_at_end (Optional[int]): The inference client's weight version when the group finished.
+            A group whose two versions differ was paused across a weight sync and resumed with new weights.
     """
 
     generator_output: GeneratorOutput
@@ -93,6 +99,8 @@ class GeneratedOutputGroup:
     global_step_when_scheduled: int
     group_completion_time_s: Optional[float] = None
     prompts: Optional[List[Any]] = None
+    weight_version_at_start: Optional[int] = None
+    weight_version_at_end: Optional[int] = None
 
 
 @dataclass
@@ -1098,6 +1106,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                 global_step_at_start = self.global_step  # for staleness control
 
                 group_start_time = time.monotonic()
+                weight_version_at_start = self._weight_version()
                 if "disable_tqdm" in inspect.signature(self.generator.generate).parameters:
                     # A workaround to disable tqdm for the SkyRLGymGenerator.generate method which will
                     # blast the console with each worker's progress bar.
@@ -1107,6 +1116,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                 else:
                     cur_generator_output: GeneratorOutput = await self.generator.generate(generator_input)
                 group_completion_time_s = time.monotonic() - group_start_time
+                weight_version_at_end = self._weight_version()
 
                 # 4. Enqueue the completed group and mark accepted to free capacity slot.
                 try:
@@ -1117,6 +1127,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                             global_step_when_scheduled=global_step_at_start,
                             group_completion_time_s=group_completion_time_s,
                             prompts=generator_input["prompts"],
+                            weight_version_at_start=weight_version_at_start,
+                            weight_version_at_end=weight_version_at_end,
                         )
                     )
                 except asyncio.QueueFull:
@@ -1168,6 +1180,9 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         # `generator_input["prompts"]`).
         prompts: List[Any] = []
         uids = []
+        # Per trajectory: True if the whole group was generated with the weights the trainer holds now.
+        on_current_weights: List[bool] = []
+        current_version = self._weight_version()
         stalenesses = []
         staleness_violation_count = 0
         bounds_staleness = self._bounds_staleness()
@@ -1198,6 +1213,9 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             # (n_samples_per_prompt * variable turns_per_trajectory), so the uid fanout is per-group.
             group_size = len(cur_generated_output_group.generator_output["response_ids"])
             uids.extend([cur_generated_output_group.uid] * group_size)
+            on_current_weights.extend(
+                [self._generated_on_current_weights(cur_generated_output_group, current_version)] * group_size
+            )
 
             # Check staleness violation.
             if bounds_staleness and cur_staleness > self.max_staleness_steps:
@@ -1334,7 +1352,23 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                     include_idx=False,
                 )
 
-        return self.convert_to_training_input(generator_output, uids)
+        training_input = self.convert_to_training_input(generator_output, uids)
+        if current_version is not None:
+            training_input.metadata[ON_CURRENT_WEIGHTS] = on_current_weights
+            self.all_metrics["async/on_current_weights_ratio"] = sum(on_current_weights) / len(on_current_weights)
+        return training_input
+
+    def _weight_version(self) -> Optional[int]:
+        """The inference client's weight version (the number of weight syncs so far), or None if it has none."""
+        return getattr(self.inference_engine_client, "weight_version", None)
+
+    @staticmethod
+    def _generated_on_current_weights(group: GeneratedOutputGroup, current_version: Optional[int]) -> bool:
+        return (
+            current_version is not None
+            and group.weight_version_at_start == current_version
+            and group.weight_version_at_end == current_version
+        )
 
     def save_checkpoints(self) -> str:
         """
