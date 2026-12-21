@@ -17,7 +17,7 @@ on the home rank. Its sum order is free, because only the gradient comes from it
 """
 
 import functools
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -96,9 +96,55 @@ class ReduceScatterV(torch.autograd.Function):
         return all_gather_v(grad, ctx.counts, ctx.group), None, None
 
 
+class GradientOnlyReduceScatterV(torch.autograd.Function):
+    """``ReduceScatterV`` for a caller that uses only the gradient, cast to ``dtype``.
+
+    The forward sends nothing and returns zeros of the output shape in ``dtype``. The backward gathers the
+    gradient in ``dtype`` and casts it to the dtype of ``y``. That gives the same gradient as
+    ``ReduceScatterV.apply(y, ...).to(dtype)``, whose backward casts first and gathers in the wider dtype.
+    """
+
+    @staticmethod
+    def forward(ctx, y: Tensor, counts: List[int], group: dist.ProcessGroup, dtype: torch.dtype) -> Tensor:
+        ctx.counts, ctx.group, ctx.y_dtype = counts, group, y.dtype
+        return y.new_zeros((counts[dist.get_rank(group)],) + tuple(y.shape[1:]), dtype=dtype)
+
+    @staticmethod
+    def backward(ctx, grad: Tensor):
+        return all_gather_v(grad, ctx.counts, ctx.group).to(ctx.y_dtype), None, None, None
+
+
+@_labelled
+def split_sizes(
+    experts: Tensor, counts: List[int], experts_per_rank: int, group: dist.ProcessGroup
+) -> Tuple[List[int], List[int]]:
+    """The ``send_rows_home`` split sizes of this rank, with one device-to-host copy.
+
+    Returns ``(send, recv)``. ``send[r]``: the (token, k) pairs of rank ``r``'s tokens that this rank's experts
+    serve. ``recv[r]``: the (token, k) pairs of this rank's tokens that rank ``r``'s experts serve. Arguments
+    as in ``send_rows_home``.
+    """
+    rank, size = dist.get_rank(group), group_size(group)
+    owner = (experts.long() // experts_per_rank).view(len(experts), -1)
+    device = experts.device
+    token_rank = torch.repeat_interleave(
+        torch.arange(size, device=device), torch.tensor(counts, device=device), output_size=len(experts)
+    )
+    send = torch.bincount(token_rank, weights=(owner == rank).sum(dim=1).double(), minlength=size)
+    start = sum(counts[:rank])
+    recv = torch.bincount(owner[start : start + counts[rank]].flatten(), minlength=size)
+    both = torch.cat([send.long(), recv]).tolist()
+    return both[:size], both[size:]
+
+
 @_labelled
 def send_rows_home(
-    rows: Tensor, experts: Tensor, counts: List[int], experts_per_rank: int, group: dist.ProcessGroup
+    rows: Tensor,
+    experts: Tensor,
+    counts: List[int],
+    experts_per_rank: int,
+    group: dist.ProcessGroup,
+    splits: Optional[Tuple[List[int], List[int]]] = None,
 ) -> Tensor:
     """The expert output rows of this rank's tokens, in (token, k) order: ``[counts[rank] * top_k, C]``.
 
@@ -108,14 +154,13 @@ def send_rows_home(
         experts: ``[sum(counts), top_k]`` global expert ids of the gathered tokens. All ranks hold the same ids.
         counts: Token count of every rank.
         experts_per_rank: Experts on one rank; rank ``r`` holds experts ``[r * experts_per_rank, ...)``.
+        splits: ``split_sizes(experts, counts, experts_per_rank, group)``, when the caller already has it.
     """
-    rank, size = dist.get_rank(group), group_size(group)
+    rank = dist.get_rank(group)
     owner = (experts.long() // experts_per_rank).view(len(experts), -1)
-    starts = [sum(counts[:r]) for r in range(size)]
-    mine = owner == rank
-    send_splits = [int(mine[s : s + n].sum()) for s, n in zip(starts, counts)]
-    own = owner[starts[rank] : starts[rank] + counts[rank]].flatten()
-    recv_splits = torch.bincount(own, minlength=size).tolist()
+    start = sum(counts[:rank])
+    own = owner[start : start + counts[rank]].flatten()
+    send_splits, recv_splits = splits if splits is not None else split_sizes(experts, counts, experts_per_rank, group)
     received = rows.new_empty((own.numel(), rows.shape[-1]))
     dist.all_to_all_single(
         received, rows.contiguous(), output_split_sizes=recv_splits, input_split_sizes=send_splits, group=group

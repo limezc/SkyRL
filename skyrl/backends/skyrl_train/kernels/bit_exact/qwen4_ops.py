@@ -48,6 +48,31 @@ def host_bounds(cu_seqlens: Tensor) -> List[int]:
     return bounds if bounds is not None else cu_seqlens.tolist()
 
 
+_CONV_METADATA = "_skyrl_conv_metadata"
+
+
+def conv_metadata(cu_seqlens: Tensor, device: torch.device):
+    """The launch metadata of vLLM's ``causal_conv1d_fn`` for one packed prefill, from the host bounds.
+
+    Without it, the kernel copies the sequence lengths to the host on every call. The result is stored on
+    ``cu_seqlens``: the GDN layers of one micro-batch build it once. The kernel only reads it.
+    """
+    from types import SimpleNamespace
+
+    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+
+    cache = getattr(cu_seqlens, _CONV_METADATA, None)
+    if cache is None:
+        cache = {}
+        setattr(cu_seqlens, _CONV_METADATA, cache)
+    key = torch.device(device)
+    if key not in cache:
+        bounds = torch.tensor(host_bounds(cu_seqlens), dtype=torch.int32)
+        nums_dict, batch_ptr, offsets = compute_causal_conv1d_metadata(bounds, device=key)
+        cache[key] = SimpleNamespace(nums_dict=nums_dict, batch_ptr=batch_ptr, token_chunk_offset_ptr=offsets)
+    return cache[key]
+
+
 class LoRAFactors(NamedTuple):
     """One adapter on a (possibly packed) vLLM linear: a factor pair per output slice, in vLLM's slice order."""
 
@@ -617,6 +642,7 @@ def gdn_op(
             has_initial_state=torch.zeros(num_seqs, dtype=torch.bool, device=inp.device),
             cache_indices=torch.arange(1, num_seqs + 1, dtype=torch.int32, device=inp.device),
             query_start_loc=starts,
+            metadata=conv_metadata(cu_seqlens, inp.device),
         )
         q, k, v, g, beta = fused_post_conv_prep(
             conv_output=conv.transpose(0, 1).contiguous(),
@@ -1287,6 +1313,7 @@ def moe_reference(
     ep_group=None,
     ep_counts: Optional[List[int]] = None,
     native_routed: bool = False,
+    routed_value: bool = True,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """HF ``Qwen4ExpTextSparseMoeBlock``, unmerged: ``(routed, shared, shared_gate)``.
 
@@ -1302,6 +1329,9 @@ def moe_reference(
     ``ep_counts`` holds the token count of every rank. ``experts`` then covers the tokens of all ranks.
 
     ``native_routed``: compute the routed experts with Invariant-kernel's MoE (``native_backward.routed_moe``).
+
+    ``routed_value``: False when the caller differentiates the output and does not read its value. Under expert
+    parallel, ``routed`` is then zeros with the correct gradient, and the forward reduce-scatter sends nothing.
     """
     lora = lora or {}
     t, hidden = x.shape
@@ -1326,7 +1356,9 @@ def moe_reference(
         routed = native.routed_moe(x, w_gate_up, w_down, weights, experts, ep_group if is_ep else None)
         return routed.to(x.dtype), shared, shared_gate
     if expert_parallel.group_size(ep_group) > 1:
-        routed = _routed_reference_ep(x, w_router, w_gate_up, w_down, top_k, experts, ep_group, ep_counts)
+        routed = _routed_reference_ep(
+            x, w_router, w_gate_up, w_down, top_k, experts, ep_group, ep_counts, value_needed=routed_value
+        )
         return routed, shared, shared_gate
 
     logits = F.linear(x, w_router).float()
@@ -1359,11 +1391,16 @@ def _routed_reference_ep(
     experts: Optional[Tensor],
     group,
     counts: List[int],
+    *,
+    value_needed: bool = True,
 ) -> Tensor:
     """The routed output of this rank's tokens when every rank holds ``E / ep`` experts.
 
     Every rank gathers all tokens, runs its own experts on the pairs that they serve, and adds the weighted rows
     per token. ``ReduceScatterV`` sums the partial outputs of all ranks on each token's home rank.
+
+    ``value_needed=False`` returns zeros with the same gradient: ``GradientOnlyReduceScatterV`` skips the forward
+    reduce-scatter and gathers the gradient in the dtype of ``x``.
     """
     x_all = expert_parallel.AllGatherV.apply(x, counts, group)
     t, hidden = x_all.shape
@@ -1387,6 +1424,8 @@ def _routed_reference_ep(
     out = _expert_mlp(rows, counts_e, w_gate_up, w_down, grouped=x.is_cuda and hasattr(torch, "_grouped_mm"))
     weighted = out.float() * weights.flatten().index_select(0, order)[:, None]
     partial = x_all.new_zeros((t, hidden), dtype=torch.float32).index_add(0, order // top_k, weighted)
+    if not value_needed:
+        return expert_parallel.GradientOnlyReduceScatterV.apply(partial, counts, group, x.dtype)
     return expert_parallel.ReduceScatterV.apply(partial, counts, group).to(x.dtype)
 
 
@@ -1599,10 +1638,19 @@ def moe_op(
             return _engine_block_output(routed, shared, shared_gate, merge_shared)
         # This rank's rows of the pairs that its experts serve, in (token, k) order, go to the tokens' home ranks.
         # The home rank sums the rows of its tokens in the engine's order.
+        splits = expert_parallel.split_sizes(selected, ep_counts, local_experts, ep_group)
+        # A stable sort puts this rank's pairs first, in (token, k) order; the split sizes give their number,
+        # so no boolean mask (and its device sync) selects them.
         mine = (selected.long() // local_experts == ep_rank).flatten()
-        permuted = unfinalized.expanded_idx_to_permuted_idx.flatten()[mine].long()
+        pairs = torch.argsort((~mine).to(torch.int8), stable=True)[: sum(splits[0])]
+        permuted = unfinalized.expanded_idx_to_permuted_idx.flatten().index_select(0, pairs).long()
         home_rows = expert_parallel.send_rows_home(
-            unfinalized.gemm2_permuted.index_select(0, permuted), selected, ep_counts, local_experts, ep_group
+            unfinalized.gemm2_permuted.index_select(0, permuted),
+            selected,
+            ep_counts,
+            local_experts,
+            ep_group,
+            splits=splits,
         )
         start, count = sum(ep_counts[:ep_rank]), ep_counts[ep_rank]
         slots = torch.arange(count * top_k, dtype=torch.int32, device=inp.device).view(count, top_k)
@@ -1634,6 +1682,7 @@ def moe_op(
             ep_group=ep_group,
             ep_counts=ep_counts,
             native_routed=native_backward,
+            routed_value=False,
         )
         return _moe_block_output_reference(out) if merge_shared else out
 

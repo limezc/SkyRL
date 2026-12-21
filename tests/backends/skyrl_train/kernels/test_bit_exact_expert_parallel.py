@@ -51,6 +51,42 @@ def _send_rows_home_worker(rank, world, init_file):
     expected = slot[start * TOP_K : (start + COUNTS[rank]) * TOP_K]
     assert torch.equal(out[:, 0], expected)
 
+    send, recv = expert_parallel.split_sizes(experts, COUNTS, per_rank, group)
+    owner = experts // per_rank
+    starts = [sum(COUNTS[:r]) for r in range(world)]
+    assert send == [int((owner[s : s + n] == rank).sum()) for s, n in zip(starts, COUNTS)]
+    assert recv == [int((owner[start : start + COUNTS[rank]] == r).sum()) for r in range(world)]
+    # The stable sort that moe_op uses picks the same pairs, in the same order, as the boolean mask.
+    pairs = torch.argsort((~mine).to(torch.int8), stable=True)[: sum(send)]
+    assert torch.equal(pairs, mine.nonzero().squeeze(1))
+    out_given = expert_parallel.send_rows_home(rows, experts, COUNTS, per_rank, group, splits=(send, recv))
+    assert torch.equal(out_given, out)
+
+
+def _gradient_only_worker(rank, world, init_file):
+    group = _init(rank, world, init_file)
+    t = _inputs()
+    per_rank = EXPERTS // world
+    start, count = sum(COUNTS[:rank]), COUNTS[rank]
+    experts_slice = slice(rank * per_rank, (rank + 1) * per_rank)
+    grads = []
+    for routed_value in (True, False):
+        leaves = [
+            t["x"][start : start + count].clone().requires_grad_(True),
+            t["w_router"].clone().requires_grad_(True),
+            t["w_gate_up"][experts_slice].clone().requires_grad_(True),
+            t["w_down"][experts_slice].clone().requires_grad_(True),
+        ]
+        routed, _, _ = ops.moe_reference(
+            *leaves, *t["shared"], top_k=TOP_K, ep_group=group, ep_counts=COUNTS, routed_value=routed_value
+        )
+        if not routed_value:
+            assert torch.equal(routed, torch.zeros_like(routed))
+        routed.backward(t["grad"][start : start + count])
+        grads.append([leaf.grad for leaf in leaves])
+    for with_value, without_value in zip(*grads):
+        assert torch.equal(with_value, without_value)
+
 
 def _reference_worker(rank, world, init_file):
     import torch.distributed as dist
@@ -87,7 +123,7 @@ def _reference_worker(rank, world, init_file):
     torch.testing.assert_close(w_router.grad, full["w_router"].grad)
 
 
-@pytest.mark.parametrize("worker", [_send_rows_home_worker, _reference_worker])
+@pytest.mark.parametrize("worker", [_send_rows_home_worker, _reference_worker, _gradient_only_worker])
 def test_expert_parallel(worker, tmp_path):
     import torch.multiprocessing as mp
 
