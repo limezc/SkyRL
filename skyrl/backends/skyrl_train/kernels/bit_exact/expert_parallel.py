@@ -114,6 +114,13 @@ class GradientOnlyReduceScatterV(torch.autograd.Function):
         return all_gather_v(grad, ctx.counts, ctx.group).to(ctx.y_dtype), None, None, None
 
 
+@functools.lru_cache(maxsize=8)
+def _token_ranks(counts: Tuple[int, ...], device: torch.device) -> Tensor:
+    """The rank of every gathered token, ``[sum(counts)]``. The MoE layers of one micro-batch share it, so the
+    host-to-device copy of ``counts`` runs once."""
+    return torch.repeat_interleave(torch.arange(len(counts)), torch.tensor(counts)).to(device)
+
+
 @_labelled
 def split_sizes(
     experts: Tensor, counts: List[int], experts_per_rank: int, group: dist.ProcessGroup
@@ -126,10 +133,7 @@ def split_sizes(
     """
     rank, size = dist.get_rank(group), group_size(group)
     owner = (experts.long() // experts_per_rank).view(len(experts), -1)
-    device = experts.device
-    token_rank = torch.repeat_interleave(
-        torch.arange(size, device=device), torch.tensor(counts, device=device), output_size=len(experts)
-    )
+    token_rank = _token_ranks(tuple(counts), experts.device)
     send = torch.bincount(token_rank, weights=(owner == rank).sum(dim=1).double(), minlength=size)
     start = sum(counts[:rank])
     recv = torch.bincount(owner[start : start + counts[rank]].flatten(), minlength=size)

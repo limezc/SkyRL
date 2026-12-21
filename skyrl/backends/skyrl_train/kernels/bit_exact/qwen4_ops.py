@@ -1314,6 +1314,7 @@ def moe_reference(
     ep_counts: Optional[List[int]] = None,
     native_routed: bool = False,
     routed_value: bool = True,
+    ep_local_pairs: Optional[int] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """HF ``Qwen4ExpTextSparseMoeBlock``, unmerged: ``(routed, shared, shared_gate)``.
 
@@ -1332,6 +1333,10 @@ def moe_reference(
 
     ``routed_value``: False when the caller differentiates the output and does not read its value. Under expert
     parallel, ``routed`` is then zeros with the correct gradient, and the forward reduce-scatter sends nothing.
+
+    ``ep_local_pairs``: under expert parallel, the number of (token, k) pairs of ``experts`` that this rank's
+    experts serve. With it, the reference selects those pairs without a device sync. Requires ``experts``
+    without negative ids.
     """
     lora = lora or {}
     t, hidden = x.shape
@@ -1357,7 +1362,16 @@ def moe_reference(
         return routed.to(x.dtype), shared, shared_gate
     if expert_parallel.group_size(ep_group) > 1:
         routed = _routed_reference_ep(
-            x, w_router, w_gate_up, w_down, top_k, experts, ep_group, ep_counts, value_needed=routed_value
+            x,
+            w_router,
+            w_gate_up,
+            w_down,
+            top_k,
+            experts,
+            ep_group,
+            ep_counts,
+            value_needed=routed_value,
+            local_pairs=ep_local_pairs,
         )
         return routed, shared, shared_gate
 
@@ -1393,6 +1407,7 @@ def _routed_reference_ep(
     counts: List[int],
     *,
     value_needed: bool = True,
+    local_pairs: Optional[int] = None,
 ) -> Tensor:
     """The routed output of this rank's tokens when every rank holds ``E / ep`` experts.
 
@@ -1400,7 +1415,7 @@ def _routed_reference_ep(
     per token. ``ReduceScatterV`` sums the partial outputs of all ranks on each token's home rank.
 
     ``value_needed=False`` returns zeros with the same gradient: ``GradientOnlyReduceScatterV`` skips the forward
-    reduce-scatter and gathers the gradient in the dtype of ``x``.
+    reduce-scatter and gathers the gradient in the dtype of ``x``. ``local_pairs``: see ``moe_reference``.
     """
     x_all = expert_parallel.AllGatherV.apply(x, counts, group)
     t, hidden = x_all.shape
@@ -1416,7 +1431,12 @@ def _routed_reference_ep(
     local_experts = w_down.shape[0]
     offset = dist.get_rank(group) * local_experts
     flat = experts.flatten()
-    local = ((flat >= offset) & (flat < offset + local_experts)).nonzero().squeeze(1)
+    is_local = (flat >= offset) & (flat < offset + local_experts)
+    if local_pairs is None:
+        local = is_local.nonzero().squeeze(1)
+    else:
+        # A stable sort lists the local pairs first, in pair order, as ``nonzero`` does.
+        local = torch.argsort((~is_local).to(torch.int8), stable=True)[:local_pairs]
     # The local pairs grouped by expert. Each pair index occurs once, so no backward adds at one index twice.
     order = local.index_select(0, torch.argsort(flat.index_select(0, local), stable=True))
     counts_e = torch.bincount(flat.index_select(0, order) - offset, minlength=local_experts)
@@ -1585,6 +1605,8 @@ def moe_op(
     # The experts the kernel routed each token to. The reference routes to the same ones: its own top-k can
     # differ at the cutoff, because it computes the router logits with another GEMM and breaks ties its own way.
     selected_experts = []
+    # The number of (token, k) pairs that this rank's experts serve, from the forward's split sizes.
+    local_pairs = []
 
     def kernel(inp, wr, *rest):
         wsg, wsu, wsd, wseg, *factors = rest[len(expert_inputs) :]
@@ -1639,6 +1661,7 @@ def moe_op(
         # This rank's rows of the pairs that its experts serve, in (token, k) order, go to the tokens' home ranks.
         # The home rank sums the rows of its tokens in the engine's order.
         splits = expert_parallel.split_sizes(selected, ep_counts, local_experts, ep_group)
+        local_pairs[:] = [sum(splits[0])]
         # A stable sort puts this rank's pairs first, in (token, k) order; the split sizes give their number,
         # so no boolean mask (and its device sync) selects them.
         mine = (selected.long() // local_experts == ep_rank).flatten()
@@ -1679,6 +1702,7 @@ def moe_op(
             top_k=top_k,
             lora=plan.unpack(factors),
             experts=selected_experts[0] if selected_experts else None,
+            ep_local_pairs=local_pairs[0] if local_pairs else None,
             ep_group=ep_group,
             ep_counts=ep_counts,
             native_routed=native_backward,

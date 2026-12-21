@@ -69,8 +69,10 @@ def _gradient_only_worker(rank, world, init_file):
     per_rank = EXPERTS // world
     start, count = sum(COUNTS[:rank]), COUNTS[rank]
     experts_slice = slice(rank * per_rank, (rank + 1) * per_rank)
+    experts = torch.topk(t["x"] @ t["w_router"].T, k=TOP_K, dim=-1).indices
+    local_pairs = int((experts // per_rank == rank).sum())
     grads = []
-    for routed_value in (True, False):
+    for routed_value, pairs in ((True, None), (False, None), (False, local_pairs)):
         leaves = [
             t["x"][start : start + count].clone().requires_grad_(True),
             t["w_router"].clone().requires_grad_(True),
@@ -78,14 +80,22 @@ def _gradient_only_worker(rank, world, init_file):
             t["w_down"][experts_slice].clone().requires_grad_(True),
         ]
         routed, _, _ = ops.moe_reference(
-            *leaves, *t["shared"], top_k=TOP_K, ep_group=group, ep_counts=COUNTS, routed_value=routed_value
+            *leaves,
+            *t["shared"],
+            top_k=TOP_K,
+            experts=experts,
+            ep_group=group,
+            ep_counts=COUNTS,
+            routed_value=routed_value,
+            ep_local_pairs=pairs,
         )
         if not routed_value:
             assert torch.equal(routed, torch.zeros_like(routed))
         routed.backward(t["grad"][start : start + count])
         grads.append([leaf.grad for leaf in leaves])
-    for with_value, without_value in zip(*grads):
-        assert torch.equal(with_value, without_value)
+    for with_value, *others in zip(*grads):
+        for other in others:
+            assert torch.equal(with_value, other)
 
 
 def _reference_worker(rank, world, init_file):
