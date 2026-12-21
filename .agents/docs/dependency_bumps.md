@@ -33,6 +33,13 @@ find, cuDNN's sublibraries resolve to it and the first cuDNN op fails with
 `tests/backends/skyrl_train/gpu/gpu_ci/megatron/test_megatron_vlm_init.py::test_vlm_sft_hf_parity`
 (a `Conv3d` through cuDNN) exercises this.
 
+Transformer Engine searches for the cuDNN wheel only under `sysconfig.get_path("purelib")`. Under
+`uv run --with`, that is an overlay env without the wheel, so on a host with no system cuDNN the TE import
+fails with `cudnn shared object not found.` TEMPORARY until TE searches `sys.path`:
+`skyrl/backends/skyrl_train/patches/cudnn/preload.py` then sets `CUDNN_HOME` to the wheel and preloads it.
+`tests/tinker/skyrl_train/test_create_model_retry_megatron.py` (run by
+`ci/gpu_ci_run_tinker_skyrl_backend.sh`, which uses `--with`) exercises this.
+
 ## Megatron-related bumps
 
 For megatron-core and megatron-bridge, follow `skyrl/backends/skyrl_train/patches/megatron/README.md`.

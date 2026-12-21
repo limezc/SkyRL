@@ -11,6 +11,12 @@ from skyrl.backends.skyrl_train.patches.flash_mla.preload import (  # noqa: E402
 
 preload_flash_mla()
 
+# Must precede the first transformer_engine import, so TE finds the cuDNN wheel under
+# `uv run --with` (see the module docstring).
+from skyrl.backends.skyrl_train.patches.cudnn.preload import preload_cudnn  # noqa: E402
+
+preload_cudnn()
+
 # Must precede FlashInfer's first import, so its JIT header symlinks point at a stable copy rather than this
 # process's `uv run --isolated` venv (see the module docstring). Does not import FlashInfer.
 from skyrl.backends.skyrl_train.patches.flashinfer.stable_export_headers import (  # noqa: E402
