@@ -162,7 +162,7 @@ async def test_an_agent_in_the_sandbox_calls_skycap_on_its_exposed_url(agent, ex
     assert len({c["agent"]["env"]["OPENAI_API_KEY"] for c in trials.configs}) == len(trials.configs)
     # Without a key (a server that requires none), the placeholder; Harbor's mini-swe-agent, which checks this
     # process's environment for a key before it starts, finds one.
-    env = gen._trial_config("/tasks/t", "https://edge.example/t/tr_x/v1", None)["agent"]["env"]
+    env = gen._trial_config("/tasks/t", "https://edge.example/t/tr_x/v1")["agent"]["env"]
     assert env["OPENAI_API_KEY"] == env["HOSTED_VLLM_API_KEY"] == PLACEHOLDER_API_KEY
     assert os.environ["MSWEA_API_KEY"] == PLACEHOLDER_API_KEY
 

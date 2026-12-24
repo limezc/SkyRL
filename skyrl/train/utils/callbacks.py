@@ -50,8 +50,12 @@ class CallbackInput:
     # Step events
     batch: Optional["TrainingInputBatch"] = None
 
-    # on_step_end of the synchronous RL trainer only - the trajectory of each of ``batch``'s rows, before padding
+    # on_step_end of the RL trainers - the trajectory of each of ``batch``'s rows, before padding
     trajectory_ids: Optional[List["TrajectoryID"]] = None
+
+    # on_step_end of the fully-async trainer only - the trajectory of each row of the groups that
+    # ``trainer.fully_async.sample_full_batch`` dropped while collecting this step's batch (empty when none)
+    dropped_trajectory_ids: Optional[List["TrajectoryID"]] = None
 
     # Step end / eval end
     metrics: Optional[Dict[str, Any]] = None

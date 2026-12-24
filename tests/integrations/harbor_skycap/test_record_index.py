@@ -33,6 +33,7 @@ from skyrl.integration.harbor_skycap.record_index import (  # noqa: E402
     RecordLog,
     SkycapRecordIndex,
 )
+from skyrl.train.generators.base import TrajectoryID  # noqa: E402
 from skyrl.train.utils.callbacks import CallbackInput  # noqa: E402
 from tests.integrations.harbor_skycap import (
     test_harbor_skycap as harbor_tests,  # noqa: E402
@@ -103,14 +104,20 @@ def wandb_trainer(run=None, backend="wandb"):
     return SimpleNamespace(tracker=SimpleNamespace(backend=backend, logger=wandb)), run
 
 
-def step_end(step=3, trajectory_ids=None, loss_masks=None) -> CallbackInput:
+def step_end(step=3, trajectory_ids=None, loss_masks=None, dropped_trajectory_ids=None) -> CallbackInput:
     """``on_step_end``'s input: one loss-mask row per trajectory id, plus a padding row as the trainer adds."""
     batch = None
     if loss_masks is not None:
         rows = [[int(any(mask))] for mask in loss_masks] + [[1]]
         batch = {"loss_mask": torch.tensor(rows)}
     return CallbackInput(
-        global_step=step, epoch=0, total_steps=9, steps_per_epoch=9, batch=batch, trajectory_ids=trajectory_ids
+        global_step=step,
+        epoch=0,
+        total_steps=9,
+        steps_per_epoch=9,
+        batch=batch,
+        trajectory_ids=trajectory_ids,
+        dropped_trajectory_ids=dropped_trajectory_ids,
     )
 
 
@@ -376,6 +383,26 @@ def test_a_batch_dropped_unfinished_is_not_indexed_with_the_next_step() -> None:
     ((artifact, _),) = run.logged
     assert {row["instance_id"] for row in artifact.index()} == {"kept"}
     assert callback.stats()["discarded"] == 1
+
+
+def test_under_fully_async_a_step_indexes_the_groups_it_trained_or_dropped() -> None:
+    """The fully-async trainer trains groups generated during earlier steps: records go by group, not by time."""
+    trainer, run = wandb_trainer()
+    records = RecordLog()
+    callback = index(records, fully_async=True)
+    entries(records, "kept", "dropped", "running")
+    callback.on_step_start(trainer, step_end(step=4), None)  # discards nothing: "running" is still generating
+    kept, dropped = TrajectoryID("kept", 0), TrajectoryID("dropped", 0)
+    callback.on_step_end(trainer, step_end(4, [kept], [[1]], dropped_trajectory_ids=[dropped]), None)
+    callback.on_step_start(trainer, step_end(step=5), None)
+    callback.on_step_end(trainer, step_end(5, [TrajectoryID("running", 0)], [[1]], dropped_trajectory_ids=[]), None)
+    entries(records, "unconsumed")  # in the partial batch discarded when the epoch ran out; no step takes it
+    callback.on_epoch_end(trainer, step_end(step=6), None)
+    assert callback.close()
+
+    indexed = [{row["instance_id"]: row["trained"] for row in artifact.index()} for artifact, _ in run.logged]
+    assert indexed == [{"kept": True, "dropped": False}, {"running": True}]
+    assert callback.stats()["discarded"] == 1 and records.take("train") == []
 
 
 def test_hanging_wandb_calls_are_capped_and_new_ones_refused(warnings) -> None:

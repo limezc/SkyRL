@@ -63,6 +63,7 @@ from skyrl.train.dataset.preprocess import (
     rows_to_training_input,
 )
 from skyrl.train.evaluate import evaluate
+from skyrl.train.fused_lm_head import FusedLmHeadBackend
 from skyrl.train.generators.base import (
     GeneratorInput,
     GeneratorInterface,
@@ -403,6 +404,22 @@ class RayPPOTrainer:
             self.all_timings.get("policy_train", 0.0),
             passes=self.cfg.trainer.update_epochs_per_batch,
         )
+
+    def training_throughput_metrics(self, training_input: TrainingInputBatch) -> Dict[str, float]:
+        """Returns the throughput and MFU metrics for the critic and policy training of the step just run.
+
+        ``trainer/tokens_per_second_per_gpu`` divides the batch's tokens (its ``attention_mask``: prompt and
+        response tokens of every row, including rows padded in to balance data-parallel ranks) by the driver's
+        ``train_critic_and_policy`` timing and the policy's GPU count. The MFU metrics are
+        :meth:`policy_mfu_metrics`.
+        """
+        metrics: Dict[str, float] = {}
+        train_time = self.all_timings.get("train_critic_and_policy", 0.0)
+        if train_time > 0 and training_input.get("attention_mask") is not None:
+            total_tokens = int(training_input["attention_mask"].sum().item())
+            metrics["trainer/tokens_per_second_per_gpu"] = total_tokens / (train_time * self._num_training_gpus)
+        metrics.update(self.policy_mfu_metrics(training_input))
+        return metrics
 
     def add_callback(self, callback: TrainingCallback) -> None:
         """Register a callback. Events fired after this call reach the new callback."""
@@ -747,14 +764,7 @@ class RayPPOTrainer:
 
                     # 11. set logs
                     logger.info(status)
-                    # Throughput metrics
-                    train_time = self.all_timings.get("train_critic_and_policy", 0.0)
-                    if train_time > 0 and training_input.get("attention_mask") is not None:
-                        total_tokens = int(training_input["attention_mask"].sum().item())
-                        self.all_metrics["trainer/tokens_per_second_per_gpu"] = total_tokens / (
-                            train_time * self._num_training_gpus
-                        )
-                    self.all_metrics.update(self.policy_mfu_metrics(training_input))
+                    self.all_metrics.update(self.training_throughput_metrics(training_input))
                     # log epoch info
                     self.all_metrics.update(
                         {
@@ -1454,6 +1464,11 @@ class RayPPOTrainer:
             - `["values"]`: Float[torch.Tensor, "batch_size response_len"]
         """
         fwd_keys = ["sequences", "attention_mask"]
+        if (
+            self.cfg.trainer.fused_lm_head_logprob_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
+            and self.cfg.trainer.fused_lm_head_block_sparse_forward_only
+        ):
+            fwd_keys.append("loss_mask")
         if training_input.get("rollout_expert_indices") is not None:
             fwd_keys.append("rollout_expert_indices")
         if training_input.get("router_padding_mask") is not None:

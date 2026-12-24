@@ -10,9 +10,6 @@ agent:
     temperature: 0.3
 environment:
   type: docker
-  override_cpus: 2
-  override_memory_mb: 4096
-  override_storage_mb: 4096
   kwargs:
     auto_stop_interval_mins: null
 verifier:

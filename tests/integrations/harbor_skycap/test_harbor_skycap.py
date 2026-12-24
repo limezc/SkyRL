@@ -42,7 +42,10 @@ from skyrl.integration.harbor_skycap.harbor_generator import (
     HarborSkycapGenerator,  # noqa: E402
 )
 from skyrl.train.generators.base import TrajectoryID  # noqa: E402
-from skyrl.train.generators.utils import concatenate_generator_outputs  # noqa: E402
+from skyrl.train.generators.utils import (  # noqa: E402
+    build_vllm_cache_salt,
+    concatenate_generator_outputs,
+)
 from skyrl.train.utils.rate_limiter import RateLimiterConfig  # noqa: E402
 from skyrl.train.utils.trainer_utils import validate_generator_output  # noqa: E402
 from tests.backends.skyrl_train.sample_support_helpers import csr, dense  # noqa: E402
@@ -157,13 +160,14 @@ def harbor_cfg() -> dict:
         return yaml.safe_load(f)
 
 
-def batch(*scripts: str, repetitions: int = 1) -> dict:
+def batch(*scripts: str, repetitions: int = 1, phase: str = "train") -> dict:
     prompts, ids = [], []
     for script in scripts:
         for repetition in range(repetitions):
             prompts.append(script)
             ids.append(TrajectoryID(instance_id=script, repetition_id=repetition))
-    return {"prompts": prompts, "trajectory_ids": ids, "batch_metadata": SimpleNamespace(global_step=3)}
+    metadata = SimpleNamespace(global_step=3, training_phase=phase)
+    return {"prompts": prompts, "trajectory_ids": ids, "batch_metadata": metadata}
 
 
 @pytest_asyncio.fixture
@@ -171,7 +175,9 @@ async def generator(skycap):
     """Makes generators against the test's skycap, and closes each one's pool when the test ends."""
     made = []
 
-    def make(train_paths: str = "all", check_first_batch: bool = True, **cfg) -> HarborSkycapGenerator:
+    def make(
+        train_paths: str = "all", check_first_batch: bool = True, first_batch_size: int | None = None, **cfg
+    ) -> HarborSkycapGenerator:
         made.append(
             HarborSkycapGenerator(
                 generator_cfg(**cfg),
@@ -180,6 +186,7 @@ async def generator(skycap):
                 SimpleNamespace(weight_version=7),
                 train_paths=train_paths,
                 check_first_batch=check_first_batch,
+                first_batch_size=first_batch_size,
             )
         )
         return made[-1]
@@ -223,7 +230,22 @@ async def test_a_linear_trial_is_one_complete_multi_turn_row(skycap, router, tri
         assert (row[0] == token) if trained else (row == -1).all()
     # The router saw the trajectory as one session, salted, with the imposed top_k, and was told when it ended.
     assert len(set(router.sessions)) == 1 and router.released == router.sessions[:1]
-    assert all(r["cache_salt"] and r["sampling_params"]["top_k"] == TOP_K for r in router.requests)
+    salt = build_vllm_cache_salt(7, "policy")
+    assert all(r["cache_salt"] == salt and r["sampling_params"]["top_k"] == TOP_K for r in router.requests)
+
+
+@pytest.mark.asyncio
+async def test_each_trial_is_salted_with_the_weight_version_it_starts_under(skycap, router, trials) -> None:
+    """Under fully-async training a trial queued behind the rate limiter can start after a weight sync."""
+    versions = iter(range(7, 100))
+    engines = type("Engines", (), {"weight_version": property(lambda self: next(versions))})()
+    gen = HarborSkycapGenerator(generator_cfg(), harbor_cfg(), [skycap.url], engines)
+    try:
+        await gen.generate(batch("linear", repetitions=2), disable_tqdm=True)
+    finally:
+        await gen.close()
+    salt_by_trajectory = dict(zip(router.sessions, (request["cache_salt"] for request in router.requests)))
+    assert sorted(salt_by_trajectory.values()) == sorted(build_vllm_cache_salt(v, "policy") for v in (7, 8))
 
 
 @pytest.mark.asyncio
@@ -330,6 +352,10 @@ async def test_final_keeps_one_row_per_trial_across_a_mixed_batch(skycap, trials
     # A summarizing trial trains only what follows the summary: the history before it is off the final path.
     summarized = [i for i, t in enumerate(out["trajectory_ids"]) if t.instance_id == "summarize"]
     assert all(decode(out["prompt_token_ids"][i]).startswith("usersummary") for i in summarized)
+    # Turns per trial: 2 for "discard" (its first and last replies) and "linear", 1 for "summarize".
+    metrics = out["rollout_metrics"]
+    assert metrics["generate/skycap/min_num_turns"] == 1 and metrics["generate/skycap/max_num_turns"] == 2
+    assert metrics["generate/skycap/avg_num_turns"] == pytest.approx(5 / 3)
 
 
 @pytest.mark.asyncio
@@ -396,7 +422,8 @@ async def test_the_harness_is_pointed_at_skycap_not_the_engine(skycap, trials, g
 
     assert kwargs["api_base"].startswith(f"{skycap.url}/t/")
     assert "collect_rollout_details" not in kwargs
-    assert kwargs["llm_kwargs"]["api_key"] and kwargs["llm_kwargs"]["extra_body"]["cache_salt"]
+    # The salt goes to skycap with the trajectory, not through the agent.
+    assert kwargs["llm_kwargs"]["api_key"] and "extra_body" not in kwargs["llm_kwargs"]
 
 
 @pytest.mark.parametrize("fraction, sibling_trains", [(TIMEOUT_MASK_INSTANCE_FRACTION, False), (1.0, True)])
@@ -513,26 +540,83 @@ async def test_a_trial_with_no_captured_tokens_is_retried_then_masked_not_reward
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "batches, check, stops",
+    "batches, size, check, stops",
     [
-        ([("silent",)], True, True),
-        ([("silent",)], False, False),
-        ([("silent", "linear")], True, False),
-        ([("linear",), ("silent",)], True, False),
+        ([("silent",)], None, True, 1),
+        ([("silent",)], None, False, None),
+        ([("silent", "linear")], None, True, None),
+        ([("linear",), ("silent",)], None, True, None),
+        ([("eval:silent",), ("linear",)], None, True, None),
+        # The fully-async trainer generates one group per call: the check spans the batch's calls.
+        ([("silent",), ("silent",)], 2, True, 2),
+        ([("silent",), ("linear",), ("silent",)], 2, True, None),
     ],
-    ids=["nothing trains", "check off", "one trajectory trains", "a later batch"],
+    ids=[
+        "nothing trains",
+        "check off",
+        "one trajectory trains",
+        "a later batch",
+        "eval doesn't count",
+        "no group of the batch trains",
+        "one group of the batch trains",
+    ],
 )
-async def test_a_first_batch_with_nothing_to_train_stops_the_run(skycap, trials, generator, batches, check, stops):
-    gen = generator(check_first_batch=check)
+async def test_a_first_batch_with_nothing_to_train_stops_the_run(
+    skycap, trials, generator, batches, size, check, stops
+):
+    gen = generator(check_first_batch=check, first_batch_size=size)
+
+    def generate(scripts):
+        phase, _, script = scripts[0].rpartition(":")
+        return gen.generate(batch(script, *scripts[1:], phase=phase or "train"), disable_tqdm=True)
+
     *earlier, last = batches
     for scripts in earlier:
-        await gen.generate(batch(*scripts), disable_tqdm=True)
+        await generate(scripts)
     if stops:
-        with pytest.raises(RuntimeError, match=r"first batch \(1\).*~/trials.*skycap\.check_first_batch=false"):
-            await gen.generate(batch(*last), disable_tqdm=True)
+        message = rf"first batch \({stops}\).*~/trials.*skycap\.check_first_batch=false"
+        with pytest.raises(RuntimeError, match=message):
+            await generate(last)
     else:
-        out = await gen.generate(batch(*last), disable_tqdm=True)
+        out = await generate(last)
         assert len(out["trajectory_ids"]) == len(last)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_trains", [True, False], ids=["first group trains", "first group fails too"])
+async def test_the_first_batch_is_the_groups_that_start_first_not_those_that_finish_first(
+    monkeypatch, generator, first_trains
+):
+    """Under fully-async a group whose trials all fail returns first: it must not stand in for the first batch."""
+    from skyrl.integration.harbor_skycap import harbor_generator
+
+    gen = generator(first_batch_size=1)
+    release = asyncio.Event()
+
+    async def trial(prompt, trajectory_id, *_args):
+        if trajectory_id.instance_id == "first":
+            await release.wait()
+            return SimpleNamespace(samples=[object()] if first_trains else [])
+        return SimpleNamespace(samples=[])  # a broken task: fails at once
+
+    monkeypatch.setattr(gen, "_trial", trial)
+    monkeypatch.setattr(harbor_generator, "compose", lambda *args, **kwargs: {"rollout_metrics": {}})
+
+    def call(instance_id):
+        return gen.generate(
+            {"prompts": [[{"role": "user", "content": "q"}]], "trajectory_ids": [TrajectoryID(instance_id, 0)]},
+            disable_tqdm=True,
+        )
+
+    first = asyncio.create_task(call("first"))
+    await asyncio.sleep(0)
+    await call("later")  # finishes first, with nothing to train, and doesn't trip the check
+    release.set()
+    if first_trains:
+        await first
+    else:
+        with pytest.raises(RuntimeError, match=r"first batch \(1\)"):
+            await first
 
 
 def test_a_batch_with_nothing_to_train_still_carries_padded_support() -> None:
@@ -552,6 +636,28 @@ def assert_routes_are_the_rows_own(out) -> None:
         length = len(prompt) + len(response)
         assert routes.shape == (length - 1, LAYERS, EXPERTS_PER_TOKEN)
         assert (routes[:, 0, 0] == np.arange(length - 1) % 256).all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_first", [False, True], ids=["failed group last", "failed group first"])
+async def test_with_r3_a_failed_group_concatenates_with_routed_ones(generator, router, trials, failed_first) -> None:
+    """The fully-async trainer generates a group per call and concatenates them: a group whose trials all failed
+    has no routes of its own, and gets one dummy route per row, shaped as the others'."""
+    # The mock engine returns sampler support too, so say so: a failed group then carries padded support.
+    engine = SimpleNamespace(**vars(R3), enable_return_sample_support_set=True)
+    gen = generator(inference_engine=engine, check_first_batch=False)
+    routed = await gen.generate(batch("linear"), disable_tqdm=True)
+    failed = await gen.generate(batch("crash"), disable_tqdm=True)
+    assert failed["rollout_expert_indices"] is None and not any(any(mask) for mask in failed["loss_masks"])
+    groups = [failed, routed] if failed_first else [routed, failed]
+
+    out = concatenate_generator_outputs(groups, step_wise=True, routes_expected=True)
+
+    rows = [len(group["response_ids"]) for group in groups]
+    routes = out["rollout_expert_indices"]
+    dummies = routes[: rows[0]] if failed_first else routes[rows[0] :]
+    assert all((dummy == np.arange(EXPERTS_PER_TOKEN)).all() for dummy in dummies)
+    assert all(dummy.shape == (1, LAYERS, EXPERTS_PER_TOKEN) for dummy in dummies)
 
 
 @pytest.mark.asyncio
@@ -602,6 +708,9 @@ def test_the_generator_refuses_configs_it_cannot_serve() -> None:
         HarborSkycapGenerator(generator_cfg(), {}, ["http://x"], train_paths="longest")
     with pytest.raises(ModuleNotFoundError):
         HarborSkycapGenerator(generator_cfg(), {}, ["http://x"], train_paths="nowhere_skycap_test:rule")
+    salted = {"agent": {"kwargs": {"llm_kwargs": {"extra_body": {"cache_salt": "mine"}}}}}
+    with pytest.raises(ValueError, match="extra_body.cache_salt would override"):
+        HarborSkycapGenerator(generator_cfg(), salted, ["http://x"])
 
 
 def test_the_servers_are_started_with_a_custom_rule_and_without_a_built_in_one(monkeypatch) -> None:
@@ -634,6 +743,62 @@ def test_the_servers_render_with_the_generators_chat_template_kwargs(monkeypatch
     cfg.generator.chat_template_kwargs = {"reasoning_effort": 0.9}
     main_harbor_skycap.start_skycap(cfg, "http://router")
     assert [settings["chat_template_kwargs"] for settings in started] == [None, {"reasoning_effort": 0.9}]
+
+
+@pytest.mark.parametrize("fully_async", [False, True], ids=["sync", "fully async"])
+def test_the_flag_picks_the_trainer_and_both_keep_skycaps_wiring(monkeypatch, fully_async) -> None:
+    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+    from skyrl.integration.harbor_skycap.record_index import SkycapRecordIndex
+
+    class Trainer:
+        def __init__(self, **kwargs) -> None:
+            self.callbacks = []
+
+        def add_callback(self, callback) -> None:
+            self.callbacks.append(callback)
+
+    sync_cls, async_cls = type("Sync", (Trainer,), {}), type("Async", (Trainer,), {})
+    monkeypatch.setattr(main_harbor_skycap, "RayPPOTrainer", sync_cls)
+    monkeypatch.setattr(main_harbor_skycap, "FullyAsyncRayPPOTrainer", async_cls)
+    monkeypatch.setattr(main_harbor_skycap, "start_skycap", lambda cfg, url: SimpleNamespace(urls=["http://skycap"]))
+    monkeypatch.setattr(main_harbor_skycap, "HarborSkycapGenerator", lambda **kwargs: SimpleNamespace(**kwargs))
+    cfg = main_harbor_skycap.HarborSkycapConfig()
+    cfg.trainer.logger = "wandb"
+    cfg.trainer.fully_async.enabled = fully_async
+    cfg.trainer.train_batch_size, cfg.generator.n_samples_per_prompt = 8, 32
+    exp = object.__new__(main_harbor_skycap.HarborSkycapExp)
+    exp.cfg = cfg
+
+    engines = SimpleNamespace(get_endpoint_url=lambda: "http://router")
+    generator = exp.get_generator(cfg, None, engines)
+    if fully_async:
+        # Colocated by default: the async trainer needs the engines on GPUs of their own.
+        with pytest.raises(ValueError, match="trainer.placement.colocate_all=false"):
+            exp.get_trainer(cfg, None, None, None, None, engines, generator, None)
+        cfg.trainer.placement.colocate_all = False
+    trainer = exp.get_trainer(cfg, None, None, None, None, engines, generator, None)
+
+    assert type(trainer) is (async_cls if fully_async else sync_cls)
+    (callback,) = trainer.callbacks
+    assert isinstance(callback, SkycapRecordIndex) and callback.fully_async is fully_async
+    # Under async the first-batch check covers a training batch's trajectories, however many calls they arrive in;
+    # the synchronous trainer's first call is its first batch, trimmed or not.
+    assert generator.first_batch_size == (8 * 32 if fully_async else None)
+
+
+def test_fully_async_refuses_images_a_failed_group_cannot_carry(monkeypatch) -> None:
+    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+
+    monkeypatch.setattr(main_harbor_skycap, "FullyAsyncRayPPOTrainer", lambda **kwargs: pytest.fail("built"))
+    cfg = main_harbor_skycap.HarborSkycapConfig()
+    cfg.trainer.fully_async.enabled = True
+    cfg.trainer.placement.colocate_all = False
+    cfg.skycap.include_images = True
+    exp = object.__new__(main_harbor_skycap.HarborSkycapExp)
+    exp.cfg = cfg
+
+    with pytest.raises(ValueError, match=r"doesn't support skycap\.include_images yet"):
+        exp.get_trainer(cfg, None, None, None, None, None, SimpleNamespace(), None)
 
 
 def test_the_engine_rejects_support_that_does_not_cover_the_completion() -> None:

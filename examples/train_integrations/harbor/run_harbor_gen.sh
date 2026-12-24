@@ -17,6 +17,16 @@ TRAIN_DATA="['$DATA_DIR/CodeContests']"
 CHAT_TEMPLATE_PATH="$(dirname "$0")/../../../skyrl/train/utils/templates/qwen3_acc_thinking.jinja2"
 TRIALS_DIR="$HOME/trials_run"
 
+#-----------------------
+# Sandbox setup
+#-----------------------
+# Sandbox size and agent time limit. Harbor uses them for every task in place of the task's own
+# values; set one to null to use each task's own.
+SANDBOX_CPUS=1
+SANDBOX_MEMORY_MB=1024
+SANDBOX_STORAGE_MB=1024
+AGENT_TIMEOUT_SEC=1200
+
 #----------------
 # Infrastructure setup
 #----------------
@@ -30,6 +40,10 @@ uv run --isolated --extra fsdp --extra harbor -m examples.train_integrations.har
   data.train_data=$TRAIN_DATA \
   data.val_data=$TRAIN_DATA \
   harbor_trial_config.trials_dir=$TRIALS_DIR \
+  harbor_trial_config.agent.override_timeout_sec=$AGENT_TIMEOUT_SEC \
+  harbor_trial_config.environment.override_cpus=$SANDBOX_CPUS \
+  harbor_trial_config.environment.override_memory_mb=$SANDBOX_MEMORY_MB \
+  harbor_trial_config.environment.override_storage_mb=$SANDBOX_STORAGE_MB \
   trainer.policy.model.path="Qwen/Qwen3-8B" \
   generator.inference_engine.served_model_name="Qwen3-8B" \
   generator.inference_engine.num_engines=$NUM_GPUS \

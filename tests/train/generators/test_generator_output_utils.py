@@ -170,6 +170,97 @@ def test_reward_components_concatenation_rejects_a_mix():
             concatenate_generator_outputs(outputs)
 
 
+@pytest.mark.parametrize("missing_first", [False, True], ids=["missing last", "missing first"])
+def test_an_output_that_trains_nothing_gets_dummy_routes_shaped_as_the_others(missing_first):
+    """A generator's call whose rollouts all failed has no routes; concatenated with routed calls, as the fully-async
+    trainer does per group, each of its rows gets one route of distinct experts with the batch's [layers, topk]."""
+    routes = np.full((2, 3, 4), 7, dtype=np.uint8)
+    routed: GeneratorOutput = {
+        "prompt_token_ids": [[1]],
+        "response_ids": [[10, 11]],
+        "rewards": [1.0],
+        "loss_masks": [[1, 1]],
+        "stop_reasons": ["stop"],
+        "rollout_logprobs": None,
+        "rollout_expert_indices": [routes],
+    }
+    failed: GeneratorOutput = {
+        "prompt_token_ids": [[1], [1]],
+        "response_ids": [[12], [13]],
+        "rewards": [0.0, 0.0],
+        "loss_masks": [[0], [0]],
+        "stop_reasons": ["error", "error"],
+        "rollout_logprobs": None,
+        "rollout_expert_indices": None,
+    }
+    outputs = [failed, routed] if missing_first else [routed, failed]
+
+    out = concatenate_generator_outputs(outputs, routes_expected=True)
+
+    dummy = np.broadcast_to(np.arange(4, dtype=np.uint8), (1, 3, 4))
+    expected = [dummy, dummy, routes] if missing_first else [routes, dummy, dummy]
+    assert len(out["rollout_expert_indices"]) == 3
+    for got, want in zip(out["rollout_expert_indices"], expected):
+        assert got.dtype == want.dtype
+        np.testing.assert_array_equal(got, want)
+
+
+def test_reward_components_align_through_routeless_padding():
+    """Dummy-route padding for failed groups must not shift per-row reward components, and must not
+    fabricate them: a failed group without components still trips the all-or-none check."""
+    routes = np.zeros((2, 1, 2), dtype=np.uint8)
+    routed: GeneratorOutput = {
+        "prompt_token_ids": [[1]],
+        "response_ids": [[10, 11]],
+        "rewards": [1.0],
+        "loss_masks": [[1, 1]],
+        "stop_reasons": ["stop"],
+        "rollout_logprobs": None,
+        "rollout_expert_indices": [routes],
+        "reward_components": [{"correct": 1.0}],
+    }
+    failed: GeneratorOutput = {
+        "prompt_token_ids": [[1], [1]],
+        "response_ids": [[12], [13]],
+        "rewards": [0.0, 0.0],
+        "loss_masks": [[0], [0]],
+        "stop_reasons": ["error", "error"],
+        "rollout_logprobs": None,
+        "rollout_expert_indices": None,
+        "reward_components": [{"correct": 0.0}, {"correct": 0.0}],
+    }
+
+    out = concatenate_generator_outputs([routed, failed], routes_expected=True)
+
+    assert out["reward_components"] == [{"correct": 1.0}, {"correct": 0.0}, {"correct": 0.0}]
+    dummy = np.broadcast_to(np.arange(2, dtype=np.uint8), (1, 1, 2))
+    assert len(out["rollout_expert_indices"]) == 3
+    np.testing.assert_array_equal(out["rollout_expert_indices"][0], routes)
+    for got in out["rollout_expert_indices"][1:]:
+        np.testing.assert_array_equal(got, dummy)
+
+    failed_without_components = {**failed, "reward_components": None}
+    with pytest.raises(ValueError, match="all have null reward_components"):
+        concatenate_generator_outputs([routed, failed_without_components], routes_expected=True)
+
+
+def test_slice_generator_output_reorders_reward_components():
+    generator_output: GeneratorOutput = {
+        "prompt_token_ids": [[1], [2], [3]],
+        "response_ids": [[10], [20], [30]],
+        "rewards": [1.0, 2.0, 3.0],
+        "loss_masks": [[1], [1], [1]],
+        "stop_reasons": ["stop", "stop", "stop"],
+        "rollout_logprobs": None,
+        "reward_components": [{"correct": 1.0}, {"correct": 2.0}, {"correct": 3.0}],
+    }
+
+    sliced = slice_generator_output(generator_output, [2, 0])
+
+    assert sliced["reward_components"] == [{"correct": 3.0}, {"correct": 1.0}]
+    assert sliced["rewards"] == [3.0, 1.0]
+
+
 def test_slice_generator_output_slices_each_component_of_a_dict_field():
     generator_output: GeneratorOutput = {
         "prompt_token_ids": [[1], [2], [3]],
@@ -247,13 +338,20 @@ def test_generator_specific_metrics_concatenate_by_the_words_of_their_key():
             "rollout_metrics": metrics,
         }
 
-    keys = ("x/setup_time_p95", "x/setup_time_max", "x/num_failed/TerminatedError", "x/step1_count")
-    out1 = make_output(dict(zip(keys, (2.0, 2.0, 1, 1))))
-    out2 = make_output(dict(zip(keys, (4.0, 5.0, 2, 3))))
+    keys = (
+        "x/setup_time_p95",
+        "x/setup_time_max",
+        "x/setup_time_min",
+        "x/num_failed/TerminatedError",
+        "x/step1_count",
+    )
+    out1 = make_output(dict(zip(keys, (2.0, 2.0, 2.0, 1, 1))))
+    out2 = make_output(dict(zip(keys, (4.0, 5.0, 1.0, 2, 3))))
     metrics = concatenate_generator_outputs([out1, out2])["rollout_metrics"]
 
     assert metrics["x/setup_time_p95"] == pytest.approx(3.0)
     assert metrics["x/setup_time_max"] == 5.0
+    assert metrics["x/setup_time_min"] == 1.0
     # Neither "min" inside "Terminated" nor "p1" inside "step1" is a word of the key: both are counts.
     assert metrics["x/num_failed/TerminatedError"] == 3
     assert metrics["x/step1_count"] == 4
@@ -378,6 +476,38 @@ class TestMergeStepwiseOutput:
         assert merged["stop_reasons"] == ["eos"]
         assert merged["trajectory_ids"] == [tid]
         assert merged["is_last_step"] == [True]
+
+    def test_reward_components_take_the_last_turn_of_the_merge_group(self):
+        """Merged rows carry the last turn's components (like scalar rewards); unmerged turns keep
+        their own, so components stay aligned with trajectory_ids through grouping."""
+        tid = _make_tid("traj_1")
+        other = _make_tid("traj_2")
+        gen_out: GeneratorOutput = {
+            "prompt_token_ids": [[10], [10, 20, 30], [99]],
+            "response_ids": [[20], [40, 41], [50]],
+            "rewards": [[1.0], [0.0, 5.0], [2.0]],
+            "loss_masks": [[1], [1, 1], [1]],
+            "stop_reasons": ["continue", "eos", "eos"],
+            "rollout_metrics": None,
+            "rollout_logprobs": None,
+            "trajectory_ids": [tid, tid, other],
+            "rollout_expert_indices": None,
+            "is_last_step": [False, True, True],
+            "reward_components": [
+                {"correct": 1.0, "format": 0.0},
+                {"correct": 0.0, "format": 1.0},
+                {"correct": 1.0, "format": 1.0},
+            ],
+        }
+
+        merged = merge_stepwise_output(gen_out)
+
+        assert len(merged["response_ids"]) == 2
+        assert merged["trajectory_ids"] == [tid, other]
+        assert merged["reward_components"] == [
+            {"correct": 0.0, "format": 1.0},
+            {"correct": 1.0, "format": 1.0},
+        ]
 
     def test_case2_response_contains_observation(self):
         """Case 2: response contains both assistant and observation tokens.

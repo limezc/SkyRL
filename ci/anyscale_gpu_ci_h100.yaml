@@ -1,6 +1,13 @@
 name: skyrl-gpu-ci-h100
 entrypoint: bash ci/gpu_ci_run_h100.sh ${H100_CI_SHARD}
-image_uri: anyscale/image/skyrl-train-ray-2.60.1-py312-cu13.0-megatron-efa-1.47:1
+# TEMPORARY: the H100 CI image is the megatron image plus CUDA 13.2 forward compatibility. The CI H100 nodes run driver
+# 580 (CUDA 13.0), and vLLM 0.35's CUDA 13.2 PTX-only kernels (Marlin) need a driver >= R595. When the nodes have that
+# driver, go back to `anyscale/image/skyrl-train-ray-2.60.1-py312-cu13.0-megatron-libfabric2.7:1`. NVIDIA does not
+# support cuda-compat-13-2 on drivers >= R610. Containerfile:
+#   FROM novaskyai/skyrl-train-ray-2.60.1-py3.12-cu13.0-megatron:libfabric2.7
+#   RUN sudo apt-get update && sudo apt-get install -y cuda-compat-13-2=595.91.07-1ubuntu1
+#   ENV LD_LIBRARY_PATH=/usr/local/cuda-13.2/compat:<LD_LIBRARY_PATH of the base image>
+image_uri: anyscale/image/skyrl-train-ray-2.60.1-py312-cu13.0-megatron-libfabric2.7-cuda-compat-13-2:1
 ray_version: "2.60.1"
 compute_config: k8s-single-node-4h100:3
 cloud: sky-anyscale-aws-us-east-1

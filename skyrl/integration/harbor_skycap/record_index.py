@@ -9,8 +9,8 @@ that once per step, as one version of the W&B artifact
 
 - ``step.json``: the step's run index, as ``run_index.md`` (next to this file)
   specifies it: ``format_version``, ``run``, ``phase`` and ``step``,
-  and a row per trajectory the generator opened during the step (every
-  attempt, retries included) with its ``instance_id``, ``repetition_id``,
+  and a row per trajectory the step consumed (every attempt, retries
+  included) with its ``instance_id``, ``repetition_id``,
   ``attempt``, ``status``, the annotations it was finished with, whether a
   later attempt ``superseded`` it, whether it ``trained``, and its ``record``
   location from ``FinishResult.record`` (``path``, ``mirror``, ``files``).
@@ -118,9 +118,15 @@ class RecordLog:
         with self._lock:
             self._entries.setdefault(phase, []).append(entry)
 
-    def take(self, phase: str) -> List[RecordEntry]:
+    def take(self, phase: str, instance_ids: Optional[Set[str]] = None) -> List[RecordEntry]:
+        """A phase's entries, removed from the log: all of them, or only those of ``instance_ids``' groups."""
         with self._lock:
-            return self._entries.pop(phase, [])
+            if instance_ids is None:
+                return self._entries.pop(phase, [])
+            entries = self._entries.get(phase, [])
+            taken = [entry for entry in entries if entry.instance_id in instance_ids]
+            self._entries[phase] = [entry for entry in entries if entry.instance_id not in instance_ids]
+            return taken
 
 
 def artifact_name(phase: str, run_id: str) -> str:
@@ -231,6 +237,9 @@ class SkycapRecordIndex(TrainingCallback):
     Args:
         records: the log the generator adds to.
         phases: the training phases to index: ``train``, ``eval``.
+        fully_async: the trainer is ``FullyAsyncRayPPOTrainer``: a step takes the train records of the groups it
+            trained or dropped (``on_step_end``'s ``trajectory_ids`` and ``dropped_trajectory_ids``), not every
+            record opened since the last step.
         queue_size: versions waiting to be logged, beyond which new ones are dropped.
         timeout: seconds one version's W&B calls may take before they are abandoned.
         attempts: tries per version for an error that may pass.
@@ -243,6 +252,7 @@ class SkycapRecordIndex(TrainingCallback):
         records: RecordLog,
         phases: Sequence[str],
         *,
+        fully_async: bool = False,
         queue_size: int = 16,
         timeout: float = 300.0,
         attempts: int = 3,
@@ -254,6 +264,7 @@ class SkycapRecordIndex(TrainingCallback):
             raise ValueError(f"skycap.wandb.phases: unknown phases {sorted(unknown)}; choose from {list(PHASES)}")
         self.records = records
         self.phases = set(phases)
+        self.fully_async = fully_async
         self.timeout = timeout
         self.attempts = attempts
         self.backoff = backoff
@@ -271,17 +282,25 @@ class SkycapRecordIndex(TrainingCallback):
         self._counts = {"logged": 0, "failed": 0, "timed_out": 0, "dropped": 0, "retried": 0, "discarded": 0}
 
     # -- events -----------------------------------------------------------------
+    def on_epoch_end(self, trainer: Any, callback_input: CallbackInput, control: TrainingControl) -> None:
+        if self.fully_async:
+            # The epoch's generation has stopped: any record still here is of a group no step consumed (cancelled
+            # in flight, or left when the epoch ran out mid-batch). Counted here, so the last epoch's are too.
+            self._discard("of a group the epoch didn't consume")
+
     def on_step_start(self, trainer: Any, callback_input: CallbackInput, control: TrainingControl) -> None:
-        # Each step's train trajectories are taken at its end, so any still here are from a batch the trainer
-        # dropped unfinished (dynamic sampling at an epoch's end), under the same global step as this one.
-        stale = self.records.take("train")
-        if stale:
-            logger.info(f"skycap record index: {len(stale)} trajectories of an unfinished step aren't indexed")
-            with self._lock:
-                self._counts["discarded"] += len(stale)
+        if not self.fully_async:
+            # Each step's train trajectories are taken at its end, so any still here are from a batch the trainer
+            # dropped unfinished (dynamic sampling at an epoch's end), under the same global step as this one.
+            # The fully-async trainer generates during the step before: those records are of groups to come.
+            self._discard("of an unfinished step")
 
     def on_step_end(self, trainer: Any, callback_input: CallbackInput, control: TrainingControl) -> None:
-        self._index(trainer, "train", callback_input.global_step, trained_keys(callback_input))
+        groups = None
+        if self.fully_async:
+            consumed = (callback_input.trajectory_ids or []) + (callback_input.dropped_trajectory_ids or [])
+            groups = {str(t.instance_id) for t in consumed}
+        self._index(trainer, "train", callback_input.global_step, trained_keys(callback_input), groups)
 
     def on_eval_end(self, trainer: Any, callback_input: CallbackInput, control: TrainingControl) -> None:
         self._index(trainer, "eval", callback_input.global_step, set())
@@ -292,7 +311,7 @@ class SkycapRecordIndex(TrainingCallback):
 
     def stats(self) -> Dict[str, int]:
         """Versions ``logged``, ``failed`` (``timed_out`` included), ``dropped`` and ``pending``; ``retried`` calls;
-        ``discarded`` trajectories, of a step the trainer dropped unfinished."""
+        ``discarded`` trajectories, of a step or group the trainer dropped unfinished."""
         with self._lock:
             return {**self._counts, "pending": self._pending}
 
@@ -328,8 +347,22 @@ class SkycapRecordIndex(TrainingCallback):
         return not left and not in_flight
 
     # -- building, on the trainer's thread ----------------------------------------
-    def _index(self, trainer: Any, phase: str, step: int, trained: Optional[Set[Tuple[str, int]]]) -> None:
-        entries = self.records.take(phase)
+    def _discard(self, reason: str) -> None:
+        stale = self.records.take("train")
+        if stale:
+            logger.info(f"skycap record index: {len(stale)} trajectories {reason} aren't indexed")
+            with self._lock:
+                self._counts["discarded"] += len(stale)
+
+    def _index(
+        self,
+        trainer: Any,
+        phase: str,
+        step: int,
+        trained: Optional[Set[Tuple[str, int]]],
+        groups: Optional[Set[str]] = None,
+    ) -> None:
+        entries = self.records.take(phase, groups)
         if phase not in self.phases or not entries:
             return
         tracker = getattr(trainer, "tracker", None)

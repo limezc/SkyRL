@@ -175,7 +175,22 @@ class _MtpPolicyWorker(MtpExportPolicyWorker):
         pytest.param(
             "sharded_rdt", False, 1, 1, 2, 1, None, False, 2, False, id="sharded_rdt_infer_tp1_trainer_pp2_2engines"
         ),
-        pytest.param("sharded_rdt", False, 1, 1, 2, 1, None, False, 2, True, id="sharded_rdt_mtp_trainer_pp2_2engines"),
+        # H100 only: on a 22 GiB L4, the 14.6 GiB MiMo-7B leaves too little memory for vLLM 0.35's KV cache plus the
+        # 1.16 GiB the engine allocates to apply the synced weights.
+        pytest.param(
+            "sharded_rdt",
+            False,
+            1,
+            1,
+            2,
+            1,
+            None,
+            False,
+            2,
+            True,
+            id="sharded_rdt_mtp_trainer_pp2_2engines",
+            marks=pytest.mark.h100,
+        ),
     ],
 )
 @pytest.mark.asyncio

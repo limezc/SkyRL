@@ -317,7 +317,9 @@ class TokensBackend:
             prompt_ids=planned.prompt_ids,
             sampling=sampling,
             model=model,
-            cache_salt=chat.body.get("cache_salt"),
+            # A request body's `cache_salt` wins; otherwise the salt the trajectory was created with, which covers
+            # harnesses that forward no body fields.
+            cache_salt=chat.body.get("cache_salt") or trajectory.meta.get("cache_salt"),
             sampling_mask=self.sampling_mask,
             routes_from=routes_from,
             features=features,

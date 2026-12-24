@@ -105,19 +105,24 @@ class HarborSkycapGenerator(GeneratorInterface):
         records: Optional[RecordLog] = None,
         include_images: bool = False,
         check_first_batch: bool = True,
+        first_batch_size: Optional[int] = None,
     ) -> None:
         """
         Args:
             generator_cfg: the run's generator config.
             harbor_cfg: Harbor's ``TrialConfig`` template.
             capture_urls: the skycap servers to spread trajectories over.
-            inference_engine_client: read for its ``weight_version``, which keys the prefix-cache salt.
+            inference_engine_client: read for its ``weight_version``, which keys the prefix-cache salt. skycap applies
+                the salt to every call of the trajectory, whether or not the agent forwards it.
             train_paths: the skycap path rule every trajectory is finished with: ``all``, ``final``, or a custom
                 rule's ``"pkg.module:function"``, which the servers must have been started with.
             records: where every trajectory opened is logged, per phase, for the W&B record index.
             include_images: the model takes images; each row carries its path's ``pixel_values`` and ``image_grid_thw``.
-            check_first_batch: raise when not one trajectory of the first ``generate`` call has anything to train
-                (``skycap.check_first_batch``).
+            check_first_batch: raise when not one of the first ``first_batch_size`` train trajectories has anything
+                to train (``skycap.check_first_batch``).
+            first_batch_size: how many train trajectories the check covers, however many ``generate`` calls they
+                arrive in (the fully-async trainer generates one group per call): the first to start, not the first
+                to finish, since a group whose trials all fail finishes first. None: the first train call's.
         """
         # Imported here too, so a bad import path fails at startup rather than at the first finish.
         load_rule(train_paths)
@@ -153,24 +158,39 @@ class HarborSkycapGenerator(GeneratorInterface):
             os.environ.setdefault("MSWEA_API_KEY", PLACEHOLDER_API_KEY)
         agent["model_name"] = f"hosted_vllm/{served}"
         kwargs = agent.setdefault("kwargs", {})
+        if "cache_salt" in ((kwargs.get("llm_kwargs") or {}).get("extra_body") or {}):
+            # skycap prefers a request's salt to the trajectory's, so a fixed one would share prefix blocks across
+            # weight versions.
+            raise ValueError(
+                "harbor_trial_config.agent.kwargs.llm_kwargs.extra_body.cache_salt would override the salt skycap "
+                "gives every call of a trajectory from the policy's weight version (generator.use_cache_salt), so "
+                "calls would share prefix-cache blocks across weight versions. Remove it; "
+                "generator.use_cache_salt=false turns salting off."
+            )
         # skycap has the tokens exactly; asking Harbor for them too is what forces the sibling to ban summarization.
         kwargs.pop("collect_rollout_details", None)
         self.include_images = include_images
         self._check_first_batch = check_first_batch
-        self._first_batch_done = False
+        self._first_batch_size = first_batch_size
+        #: Train trajectories of the first batch started and returned, and whether any of them can train.
+        self._first_batch_started = 0
+        self._first_batch_seen = 0
+        self._first_batch_trains = False
         self._rate_limiter = create_rate_limiter(getattr(generator_cfg, "rate_limit", None))
 
     async def close(self) -> None:
         """Close the pool's HTTP session. The generator can't generate afterwards."""
         await self.pool.close()
 
-    def _cache_salt(self) -> Optional[str]:
+    def _salted(self, meta: Dict[str, Any]) -> Dict[str, Any]:
+        """``meta`` with the current weight version's ``cache_salt``. skycap sends it with every engine call of the
+        trajectory, so agents that never forward a request body field (installed agents) get it too."""
         if not getattr(self.generator_cfg, "use_cache_salt", False):
-            return None
+            return meta
         weight_version = getattr(self.inference_engine_client, "weight_version", None)
         if weight_version is None:
-            return None
-        return build_vllm_cache_salt(weight_version, self._served_model_name)
+            return meta
+        return {**meta, "cache_salt": build_vllm_cache_salt(weight_version, self._served_model_name)}
 
     async def generate(self, input_batch: GeneratorInput, disable_tqdm: bool = False) -> GeneratorOutput:
         prompts = input_batch["prompts"]
@@ -182,8 +202,8 @@ class HarborSkycapGenerator(GeneratorInterface):
         metadata = input_batch.get("batch_metadata")
         step = getattr(metadata, "global_step", None)
         phase = getattr(metadata, "training_phase", "train")
-        cache_salt = self._cache_salt()
 
+        in_first_batch = phase == "train" and self._join_first_batch(len(prompts))
         outcomes: List[Optional[TrialOutcome]] = [None] * len(prompts)
         attempts = [TrialAttempts() for _ in prompts]
         progress = tqdm(
@@ -195,7 +215,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         )
 
         async def worker(index: int, prompt: ConversationType, trajectory_id: TrajectoryID) -> None:
-            outcomes[index] = await self._trial(prompt, trajectory_id, cache_salt, step, phase, attempts[index])
+            outcomes[index] = await self._trial(prompt, trajectory_id, step, phase, attempts[index])
             progress.update(1)
 
         try:
@@ -205,16 +225,8 @@ class HarborSkycapGenerator(GeneratorInterface):
         finally:
             progress.close()
 
-        if self._check_first_batch and not self._first_batch_done:
-            self._first_batch_done = True
-            if not any(outcome is not None and outcome.samples for outcome in outcomes):
-                # Where Harbor writes the trials when the template names no directory.
-                trials_dir = self._template.get("trials_dir") or TrialConfig.model_fields["trials_dir"].default
-                raise RuntimeError(
-                    f"No trajectory in the first batch ({len(outcomes)}) has anything to train; each trial's "
-                    f"exception.txt and agent logs are under {trials_dir}. "
-                    "skycap.check_first_batch=false skips this check."
-                )
+        if in_first_batch:
+            self._check_first(outcomes)
 
         output = compose(
             outcomes,
@@ -228,11 +240,36 @@ class HarborSkycapGenerator(GeneratorInterface):
         output["rollout_metrics"].update(trial_metrics(attempts))
         return output
 
+    # TODO: remove the first-batch check (skycap.check_first_batch) in a follow-up PR.
+    def _join_first_batch(self, count: int) -> bool:
+        """Whether a train call starting now is part of the first batch, which then counts its ``count`` trajectories."""
+        if not self._check_first_batch:
+            return False
+        if self._first_batch_size is None:
+            self._first_batch_size = count
+        if self._first_batch_started >= self._first_batch_size:
+            return False
+        self._first_batch_started += count
+        return True
+
+    def _check_first(self, outcomes: List[Optional[TrialOutcome]]) -> None:
+        """Raise once all of the first batch's calls are in, if not one of their trajectories has anything to train."""
+        self._first_batch_seen += len(outcomes)
+        self._first_batch_trains |= any(outcome is not None and outcome.samples for outcome in outcomes)
+        complete = self._first_batch_seen == self._first_batch_started >= self._first_batch_size
+        if complete and not self._first_batch_trains:
+            # Where Harbor writes the trials when the template names no directory.
+            trials_dir = self._template.get("trials_dir") or TrialConfig.model_fields["trials_dir"].default
+            raise RuntimeError(
+                f"No trajectory of the first batch ({self._first_batch_seen}) has anything to train; each trial's "
+                f"exception.txt and agent logs are under {trials_dir}. "
+                "skycap.check_first_batch=false skips this check."
+            )
+
     async def _trial(
         self,
         prompt: ConversationType,
         trajectory_id: TrajectoryID,
-        cache_salt: Optional[str],
         step: Optional[int],
         phase: str,
         attempts: TrialAttempts,
@@ -248,7 +285,7 @@ class HarborSkycapGenerator(GeneratorInterface):
             prefix = f"Trajectory {trajectory_id} attempt {attempt + 1}/{MAX_NUM_RETRIES_PER_TRIAL}"
             attempts.start()
             try:
-                outcome = await self._attempt(prompt, trajectory_id, cache_salt, step, phase, attempt, attempts)
+                outcome = await self._attempt(prompt, trajectory_id, step, phase, attempt, attempts)
             except PathRuleError as error:
                 logger.error(f"{prefix}: path rule {self.train_paths!r} failed, not retrying: {error}")
                 attempts.fail(error)
@@ -273,7 +310,6 @@ class HarborSkycapGenerator(GeneratorInterface):
         self,
         prompt: ConversationType,
         trajectory_id: TrajectoryID,
-        cache_salt: Optional[str],
         step: Optional[int],
         phase: str,
         attempt: int,
@@ -290,9 +326,14 @@ class HarborSkycapGenerator(GeneratorInterface):
         trajectory = None
         try:
             # The trajectory opens only once the trial may run: one queued behind the rate limiter for longer
-            # than skycap.ttl would otherwise be abandoned as idle before its agent's first call.
-            async with self._rate_limiter, self.pool.trajectory(meta, paths=self.train_paths) as trajectory:
-                config = self._trial_config(prompt, self._agent_url(trajectory), cache_salt, trajectory.api_key)
+            # than skycap.ttl would otherwise be abandoned as idle before its agent's first call. Its meta is
+            # salted then too (`async with a, b` evaluates b after entering a), with the weight version the
+            # trial starts under, however long it waited.
+            async with (
+                self._rate_limiter,
+                self.pool.trajectory(self._salted(meta), paths=self.train_paths) as trajectory,
+            ):
+                config = self._trial_config(prompt, self._agent_url(trajectory), trajectory.api_key)
                 results = await (await Trial.create(TrialConfig.model_validate(config))).run()
 
                 attempts.record(results)
@@ -367,7 +408,6 @@ class HarborSkycapGenerator(GeneratorInterface):
         self,
         prompt: ConversationType,
         base_url: str,
-        cache_salt: Optional[str],
         api_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """The trial's Harbor config. ``api_key`` is the trajectory's own key (``skycap.require_api_key``)."""
@@ -389,12 +429,6 @@ class HarborSkycapGenerator(GeneratorInterface):
         llm_kwargs = kwargs.setdefault("llm_kwargs", {})
         # Terminus-2 takes `api_base` itself but passes a key only through `llm_kwargs`.
         llm_kwargs["api_key"] = key
-        if cache_salt is not None:
-            # LiteLLM merges `extra_body` into the request body, where skycap reads `cache_salt` and forwards it.
-            extra_body = llm_kwargs.setdefault("extra_body", {})
-            if not isinstance(extra_body, dict):
-                raise TypeError("harbor_trial_config.agent.kwargs.llm_kwargs.extra_body must be a mapping")
-            extra_body["cache_salt"] = cache_salt
         return config
 
 

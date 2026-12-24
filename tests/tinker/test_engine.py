@@ -135,7 +135,8 @@ def test_process_unload_model():
     assert not engine.backend.has_model(model_id)
 
 
-def test_cleanup_stale_sessions():
+@pytest.mark.parametrize("status", ["active", "finishing"])
+def test_cleanup_stale_sessions(status):
     """Test that cleanup_stale_sessions unloads models from expired sessions."""
     config = EngineConfig(
         base_model=BASE_MODEL,
@@ -166,8 +167,8 @@ def test_cleanup_stale_sessions():
             SessionDB(
                 session_id=session_id,
                 sdk_version="test",
-                status="active",
-                last_heartbeat_at=stale_heartbeat,
+                status=status,
+                last_heartbeat_at=stale_heartbeat if status == "active" else None,
             )
         )
         session.add(

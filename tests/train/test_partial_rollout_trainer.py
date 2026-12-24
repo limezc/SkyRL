@@ -167,7 +167,7 @@ def test_partial_rollout_step_sleeps_trains_checkpoints_then_syncs(monkeypatch):
     step_groups = iter([["uid-0", "uid-1"], ["uid-2", "uid-3"]])
 
     async def _collect(*_args, **_kwargs):
-        return [SimpleNamespace(uid=uid) for uid in next(step_groups)], [], False
+        return [SimpleNamespace(uid=uid, generator_output={}) for uid in next(step_groups)], [], False
 
     async def _train(*_args, **_kwargs):
         order.append("train")

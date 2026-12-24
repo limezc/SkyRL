@@ -98,6 +98,49 @@ generator stops the run instead of taking zero-gradient steps. Each trial's
 `harbor_trial_config.trials_dir` say why. `skycap.check_first_batch=false`
 skips the check, e.g. for an agent that never calls the model.
 
+## Fully-async training
+
+`trainer.fully_async.enabled=true` trains with SkyRL's fully-async trainer
+(`skyrl/train/fully_async_trainer.py`, [tutorial](../../../docs/content/docs/tutorials/fully_async.mdx))
+instead of the synchronous one. The inference engines get GPUs of their own and
+keep generating while the policy trains: one group (one task's
+`generator.n_samples_per_prompt` trials) per `generate` call, up to
+`trainer.fully_async.max_staleness_steps` policy versions old, with weight syncs
+pausing and resuming the requests in flight.
+`trainer.fully_async.sample_full_batch=true` (with
+`trainer.algorithm.zero_variance_filter=true`) drops groups whose trials all
+scored the same and keeps sampling until a batch is full.
+
+```bash
+  trainer.strategy=megatron trainer.placement.colocate_all=false \
+  trainer.fully_async.enabled=true trainer.fully_async.max_staleness_steps=4 \
+  trainer.fully_async.num_parallel_generation_workers=8 \
+  trainer.fully_async.sample_full_batch=true trainer.algorithm.zero_variance_filter=true \
+  trainer.train_batch_size=8 trainer.policy_mini_batch_size=8 \
+  trainer.algorithm.policy_loss_type=dppo generator.batched=false \
+  generator.rate_limit.enabled=true generator.rate_limit.max_concurrency=128
+```
+
+- **Requirements** are the trainer's: `train_batch_size == policy_mini_batch_size`,
+  `generator.batched=false`, no `dynamic_sampling`, a loss on rollout logprobs (`dppo`, `rollout_is`, ...; skycap
+  returns them), training and inference on separate GPUs, and
+  `policy_mini_batch_size <= num_parallel_generation_workers <= policy_mini_batch_size * (max_staleness_steps + 1)`.
+  harbor_skycap itself doesn't support `skycap.include_images` under async yet, and refuses it.
+- **Concurrency is counted twice.** `num_parallel_generation_workers` counts groups,
+  so 8 workers at 32 samples per prompt start up to 256 trials.
+  `generator.rate_limit.max_concurrency` caps the trials (sandboxes). A group whose
+  trials wait on the limiter still holds its worker slot, so set the two together.
+- **Prefix cache.** skycap salts every engine call of a trajectory with the weight
+  version its trial started under (`generator.use_cache_salt`, below), so no trial
+  reuses prefix blocks computed under an older version than its start. The KV of a trajectory's
+  earlier turns is kept across a weight sync unless
+  `trainer.fully_async.clear_kv_cache_on_weight_sync=true`.
+- **`skycap.check_first_batch`** checks the first `train_batch_size` groups to start, not the
+  first call, so one task that fails for its own reasons doesn't stop the run. It waits for all of
+  them: groups that fail fast finish first and would otherwise stand in for the batch.
+- **The W&B record index** lists in each step the groups that step trained or
+  dropped, whichever step generated them.
+
 ## Sharing a sandbox provider
 
 A remote sandbox counts against the provider account's quota, which other runs
@@ -186,7 +229,7 @@ non-zero only when it pulled nothing.
 
 What's imposed on every call:
 - **Sampling:** `generator.sampling_params` (`temperature`, `top_p`, `top_k`, `min_p`), since the trainer computes logprobs with them.
-- **`cache_salt`:** derived from the policy's weight version. It rides in the request body and skycap forwards it.
+- **`cache_salt`:** derived from the policy's weight version when the trial starts, after the rate limiter lets it in (`generator.use_cache_salt`). The generator puts it in the trajectory's `meta`, and skycap sends it with every engine call of that trajectory. skycap prefers a `cache_salt` in a request body, which would undo the per-version salt, so the generator refuses a trial config that sets one (`harbor_trial_config.agent.kwargs.llm_kwargs.extra_body.cache_salt`).
 - **Session id:** the trajectory id, sent to the router as `X-Session-ID`.
 
 Masking is the sibling's, from the same function (`skyrl/integration/harbor/masking.py`):
@@ -214,7 +257,6 @@ counted in `generate/skycap/num_missing_route_trajectories`.
 
 - **Sampler support** (`enable_return_sample_support_set`) is passed through,
   padded to `top_k`.
-- **No W&B record index under the fully-async trainer.** It fires no callbacks.
 
 ## Tests
 

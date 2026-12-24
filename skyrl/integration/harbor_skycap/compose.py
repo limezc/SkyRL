@@ -277,7 +277,8 @@ def _rollout_routes(groups: List[List[_Row]], real: List[_Row]) -> Optional[List
         raise ValueError(f"{missing} of {len(real)} trained paths have no routed experts")
     shaped = next((row.routes for row in real if row.routes is not None), None)
     if shaped is None:
-        # Nothing trains, and no shape to pad the rest with: this step replays nothing.
+        # Nothing trains, and no shape to pad the rest with: this call replays nothing. Concatenated with calls
+        # that do (the fully-async trainer generates a group per call), its rows get dummy routes there.
         return None
     # A row without routes gets one route of distinct experts, as the trainer's own padding does
     # (``replay_padding_row``): Megatron's dispatcher needs ``tokens * topk`` distinct slots.
@@ -299,8 +300,12 @@ def _metrics(
             [o.reward for o in trained],
             trajectory_completion_times=None if any(t is None for t in times) else times,
         )
-        num_turns = sum(len(s.targets) for o in trained for s in o.samples)
-        metrics["generate/skycap/avg_num_turns"] = num_turns / len(trained)
+        # Turns per trial: the model replies on its paths (each sample's ``targets``). A context_length trial
+        # whose loss masks overlong filtering zeroed is still in ``trained``, so its replies count too.
+        num_turns = [sum(len(s.targets) for s in o.samples) for o in trained]
+        metrics["generate/skycap/avg_num_turns"] = sum(num_turns) / len(trained)
+        metrics["generate/skycap/max_num_turns"] = max(num_turns)
+        metrics["generate/skycap/min_num_turns"] = min(num_turns)
         metrics["generate/skycap/avg_num_paths"] = sum(len(o.samples) for o in trained) / len(trained)
         metrics["generate/skycap/trajectories_context_length_exceeded"] = sum(
             o.stop_reason == "context_length" for o in trained

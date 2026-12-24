@@ -37,16 +37,15 @@ RUN sudo apt-get update && sudo apt-get install -y --allow-change-held-packages 
     libnccl2=2.28.9-1+cuda13.0 \
     && sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
 
-# ---------- PyTorch + cuDNN (setup for transformer-engine) ----------
-# PyTorch + cuDNN
-RUN uv pip install --system --no-cache-dir "torch==2.11.0" "nvidia-cudnn-cu13>=9.3" && \
-    CUDNN_PATH="$(python -c 'import nvidia.cudnn as c; print(c.__path__[0])')" && \
-    sudo mkdir -p /opt && sudo ln -sfn "$CUDNN_PATH" /opt/cudnn && \
-    echo "/opt/cudnn/lib" | sudo tee /etc/ld.so.conf.d/cudnn.conf >/dev/null && sudo ldconfig
-
-ENV CUDNN_PATH=/opt/cudnn
-ENV CPATH=${CUDNN_PATH}/include:${CPATH}
-ENV LD_LIBRARY_PATH=${CUDNN_PATH}/lib:${LD_LIBRARY_PATH}
+# ---------- cuDNN ----------
+# torch and Transformer Engine load cuDNN only from the nvidia-cudnn-cu13 wheel in the project env. A second
+# cuDNN that the dynamic loader can find (LD_LIBRARY_PATH, CUDNN_PATH or the ldconfig cache) gets loaded next
+# to the wheel's copy, and cuDNN ops then fail (CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED, or no fused attention
+# backend in Transformer Engine). So remove the base image's apt cuDNN; it is held, hence
+# --allow-change-held-packages. Transformer Engine comes from prebuilt wheels, so the image needs no cuDNN.
+RUN sudo apt-get purge -y --allow-change-held-packages 'libcudnn9*' \
+    && sudo ldconfig \
+    && ! ldconfig -p | grep -q libcudnn
 
 RUN uv pip install  --system --no-cache-dir \
     nvidia-mathdx \
@@ -54,5 +53,29 @@ RUN uv pip install  --system --no-cache-dir \
     setuptools \
     wheel
 
+# Build helpers for source-built CUDA extensions.
 ENV CMAKE_ARGS=-DPython_EXECUTABLE=/home/ray/anaconda3/bin/python3
 # --------------------
+
+# ---- libfabric -------
+# TEMPORARY: remove this layer when the anyscale/ray base image ships EFA installer >= 1.50.0.
+# The base image's EFA installer 1.42.0 ships libfabric 2.1.0amzn3.0. Its shm path reports a same-host GPU-to-GPU
+# read complete before the CUDA copy has finished, so the sharded_rdt weight sync reads stale bytes on EFA nodes
+# (https://github.com/skyrl-project/SkyRL/issues/2850). libfabric 2.6.0amzn1.0 (EFA installer 1.50.0) is the first
+# with the fix. Only the libfabric packages are replaced; the rest of the base image's EFA stack (rdma-core,
+# aws-ofi-nccl, Open MPI) stays. libfabric1-aws links rdma-core statically and keeps the libfabric.so.1 ABI.
+ARG EFA_INSTALLER_VERSION=1.52.0
+RUN cd /tmp \
+    && wget -q https://efa-installer.amazonaws.com/aws-efa-installer-${EFA_INSTALLER_VERSION}.tar.gz \
+        https://efa-installer.amazonaws.com/aws-efa-installer-${EFA_INSTALLER_VERSION}.tar.gz.sig \
+        https://efa-installer.amazonaws.com/aws-efa-installer.key \
+    && gpg --import aws-efa-installer.key \
+    && gpg --verify aws-efa-installer-${EFA_INSTALLER_VERSION}.tar.gz.sig aws-efa-installer-${EFA_INSTALLER_VERSION}.tar.gz \
+    && tar -xzf aws-efa-installer-${EFA_INSTALLER_VERSION}.tar.gz \
+    && sudo dpkg -i aws-efa-installer/DEBS/UBUNTU2204/x86_64/libfabric1-aws_*.deb \
+        aws-efa-installer/DEBS/UBUNTU2204/x86_64/libfabric-aws-bin_*.deb \
+        aws-efa-installer/DEBS/UBUNTU2204/x86_64/libfabric-aws-dev_*.deb \
+    && sudo ldconfig \
+    && ldconfig -p | grep 'libfabric.so.1 ' | grep -q /opt/amazon/efa/lib \
+    && printf '%s\n' 2.6.0 "$(sed -n 's/^Version: //p' /opt/amazon/efa/lib/pkgconfig/libfabric.pc)" | sort -V -C \
+    && rm -rf /tmp/aws-efa-installer*

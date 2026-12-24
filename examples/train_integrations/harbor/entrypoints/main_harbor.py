@@ -7,6 +7,7 @@ import sys
 import ray
 import yaml
 from dataclasses import dataclass, field
+from loguru import logger
 from pathlib import Path
 from typing import Any, Dict
 
@@ -32,6 +33,28 @@ def _deep_merge(base: dict, overrides: dict) -> dict:
         else:
             base[key] = value
     return base
+
+
+def load_harbor_trial_config(cli_overrides: dict) -> dict:
+    """Returns Harbor's trial config: the defaults in ``default.yaml`` with ``cli_overrides`` merged on top.
+
+    Logs the ``override_*`` values that are set. Each one replaces the matching value of every task; without
+    one, each task's own resources and timeouts apply.
+    """
+    with open(HARBOR_DEFAULT_CONFIG) as f:
+        trial_config = _deep_merge(yaml.safe_load(f), cli_overrides)
+    overrides = {
+        f"{section}.{name}": value
+        for section, values in trial_config.items()
+        if isinstance(values, dict)
+        for name, value in values.items()
+        if name.startswith("override_") and value is not None
+    }
+    if overrides:
+        logger.info(f"Harbor trial overrides, used for every task in place of the task's own value: {overrides}")
+    else:
+        logger.debug("No Harbor trial overrides are set: each task's own resources and timeouts apply.")
+    return trial_config
 
 
 @dataclass
@@ -116,10 +139,7 @@ def skyrl_entrypoint(cfg):
 def main() -> None:
     cfg = HarborSkyRLConfig.from_cli_overrides(sys.argv[1:])
 
-    # Load harbor defaults and merge CLI overrides on top
-    with open(HARBOR_DEFAULT_CONFIG) as f:
-        defaults = yaml.safe_load(f)
-    cfg.harbor_trial_config = _deep_merge(defaults, cfg.harbor_trial_config)
+    cfg.harbor_trial_config = load_harbor_trial_config(cfg.harbor_trial_config)
 
     validate_cfg(cfg)
     if cfg.trainer.algorithm.max_seq_len is None:

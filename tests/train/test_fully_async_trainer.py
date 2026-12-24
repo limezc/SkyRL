@@ -5,8 +5,9 @@ UID tracking, and the consumer's exhaustion-aware buffer drain.
 """
 
 import asyncio
+import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from torchdata.stateful_dataloader import StatefulDataLoader
@@ -17,6 +18,7 @@ from skyrl.train.fully_async_trainer import (
     _AsyncDataloader,
     _AsyncStalenessManager,
 )
+from skyrl.train.trainer import RayPPOTrainer
 from skyrl.train.utils.async_utils import BackgroundFailure
 
 
@@ -332,8 +334,6 @@ def test_subclass_hooks_run_in_order_around_the_step(monkeypatch):
     """A subclass sees its hooks in this order per step: before training, training, checkpoint (when
     ``_checkpoint_before_weight_sync`` returns ``True``), weight sync. ``_after_training_loop`` runs once,
     before the final checkpoint."""
-    from unittest.mock import MagicMock
-
     from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
     from tests.train.test_rl_callbacks import (
         _FAKE_CKPT_PATH,
@@ -390,7 +390,7 @@ def test_subclass_hooks_run_in_order_around_the_step(monkeypatch):
     step_groups = iter([["uid-0", "uid-1"], ["uid-2", "uid-3"]])
 
     async def _collect(*_args, **_kwargs):
-        return [SimpleNamespace(uid=uid) for uid in next(step_groups)], [], False
+        return [SimpleNamespace(uid=uid, generator_output={}) for uid in next(step_groups)], [], False
 
     async def _train(*_args, **_kwargs):
         order.append("train")
@@ -428,3 +428,161 @@ def test_subclass_hooks_run_in_order_around_the_step(monkeypatch):
     # Each step logs the groups still generating at its weight sync.
     logged = [c.args[0] for c in trainer.tracker.log.call_args_list]
     assert sum("async/groups_in_flight_at_weight_sync" in payload for payload in logged) == 2
+
+
+# ---------------------------------------------------------------------------
+# Logged metrics
+# ---------------------------------------------------------------------------
+
+
+def _logged_steps(monkeypatch, trainer_cls) -> list[dict]:
+    """Runs one 2-step epoch of ``trainer_cls`` with generation, the models, eval and checkpoint writes stubbed,
+    and returns what each step logs. Every step trains on ``_stub_training_input()`` (4 tokens) on 2 policy GPUs,
+    then evaluates and saves a checkpoint."""
+    from tests.train.test_rl_callbacks import (
+        _FAKE_CKPT_PATH,
+        DummyDataset,
+        _build_test_cfg,
+        _stub_training_input,
+    )
+
+    is_async = trainer_cls is FullyAsyncRayPPOTrainer
+    cfg = _build_test_cfg()
+    cfg.trainer.eval_interval = 1
+    cfg.trainer.ckpt_interval = 1
+    cfg.trainer.placement.policy_num_gpus_per_node = 2
+    cfg.trainer.policy_mini_batch_size = cfg.trainer.train_batch_size
+    cfg.trainer.algorithm.policy_loss_type = "rollout_is"
+    cfg.trainer.fully_async.enabled = is_async
+    cfg.trainer.fully_async.num_parallel_generation_workers = cfg.trainer.train_batch_size
+    trainer = trainer_cls(
+        cfg=cfg,
+        tracker=MagicMock(),
+        tokenizer=MagicMock(pad_token_id=0, eos_token_id=2),
+        train_dataset=DummyDataset(size=4),
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+    trainer.dispatch = MagicMock(save_weights_for_sampler=AsyncMock())
+    trainer.dispatch.get_lcm_dp_size.return_value = 1
+    trainer.dispatch.get_timing_metrics.return_value = {}
+    trainer._mfu_tracker = SimpleNamespace(step_metrics=lambda *_args, **_kwargs: {"trainer/mfu": 0.5})
+
+    def train_critic_and_policy(_batch):
+        time.sleep(0.01)
+        return {"policy_loss": 0.1}
+
+    monkeypatch.setattr(trainer, "init_weight_sync_state", lambda: None)
+    monkeypatch.setattr(trainer, "postprocess_generator_output", lambda output, uids, **_kwargs: (output, uids))
+    monkeypatch.setattr(trainer, "convert_to_training_input", lambda *_args: _stub_training_input())
+    monkeypatch.setattr(trainer, "fwd_logprobs_values_reward", lambda batch: batch)
+    monkeypatch.setattr(trainer, "compute_advantages_and_returns", lambda batch: batch)
+    monkeypatch.setattr(trainer, "train_critic_and_policy", train_critic_and_policy)
+    monkeypatch.setattr(trainer, "eval", AsyncMock(return_value={"eval/score": 0.5}))
+    monkeypatch.setattr(trainer, "save_checkpoints", lambda: _FAKE_CKPT_PATH)
+    if is_async:
+        uids = iter(range(4))
+        output = {"prompt_token_ids": [[1]], "response_ids": [[2]], "rewards": [1.0], "loss_masks": [[1]]}
+
+        async def collect(*_args):
+            groups = [GeneratedOutputGroup(dict(output), str(next(uids)), trainer.global_step) for _ in range(2)]
+            return groups, [], False
+
+        monkeypatch.setattr(trainer, "_run_generate_for_a_group_loop", AsyncMock(return_value=None))
+        monkeypatch.setattr(trainer, "_collect_generation_mini_batch", collect)
+        monkeypatch.setattr(trainer._staleness_manager, "validate_state_at_epoch_end", AsyncMock(return_value=None))
+    else:
+        output = {"rollout_metrics": None, "response_ids": [[1]], "rewards": [0.0]}
+        monkeypatch.setattr(trainer, "generate", AsyncMock(return_value=output))
+        monkeypatch.setattr(
+            "skyrl.train.trainer.prepare_generator_input",
+            lambda *_args: ({"prompts": [[{"role": "user", "content": "q"}]]}, ["uid-0"]),
+        )
+
+    asyncio.run(trainer.train())
+    return [call.args[0] for call in trainer.tracker.log.call_args_list]
+
+
+def test_the_async_trainer_logs_every_metric_the_sync_trainer_logs(monkeypatch):
+    """On the same batch, each fully async step logs every key a synchronous step logs in this configuration,
+    except ``timing/generate``: generation runs in the background, so an async step has no generation call to
+    time."""
+    sync_steps = _logged_steps(monkeypatch, RayPPOTrainer)
+    async_steps = _logged_steps(monkeypatch, FullyAsyncRayPPOTrainer)
+
+    assert len(sync_steps) == len(async_steps) == 2
+    for sync_step, async_step in zip(sync_steps, async_steps):
+        assert {"timing/eval", "timing/save_checkpoints"} <= set(sync_step)
+        assert set(sync_step) - set(async_step) == {"timing/generate"}
+        for step in (sync_step, async_step):
+            # The batch's 4 tokens over the time training took, per policy GPU.
+            assert step["trainer/tokens_per_second_per_gpu"] == pytest.approx(
+                4 / (step["timing/train_critic_and_policy"] * 2)
+            )
+
+
+# ---------------------------------------------------------------------------
+# Trajectory IDs for on_step_end
+# ---------------------------------------------------------------------------
+
+
+def test_the_batch_trajectory_ids_line_up_with_the_merged_rows(monkeypatch):
+    """With merge_stepwise_output, each two-turn trajectory becomes one training row. The IDs passed to
+    on_step_end must describe those two rows, not the four pre-merge turns."""
+    from unittest.mock import MagicMock
+
+    from skyrl.train.generators.base import TrajectoryID
+    from tests.train.test_rl_callbacks import (
+        DummyDataset,
+        _build_test_cfg,
+        _stub_training_input,
+    )
+
+    cfg = _build_test_cfg()
+    cfg.trainer.fully_async.enabled = True
+    cfg.trainer.fully_async.num_parallel_generation_workers = cfg.trainer.train_batch_size
+    cfg.trainer.policy_mini_batch_size = cfg.trainer.train_batch_size
+    cfg.trainer.algorithm.policy_loss_type = "rollout_is"
+    cfg.generator.batched = False
+    cfg.generator.step_wise_trajectories = True
+    cfg.generator.merge_stepwise_output = True
+    trainer = FullyAsyncRayPPOTrainer(
+        cfg=cfg,
+        tracker=MagicMock(),
+        tokenizer=MagicMock(),
+        train_dataset=DummyDataset(size=4),
+        eval_dataset=DummyDataset(size=2),
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+
+    def two_turns(uid, reward):
+        # Turn 2's prompt extends turn 1's prompt and response, so the two merge into one row.
+        tid = TrajectoryID(uid, 0)
+        return GeneratedOutputGroup(
+            generator_output={
+                "prompt_token_ids": [[10], [10, 20, 30]],
+                "response_ids": [[20], [40]],
+                "rewards": [[0.0], [reward]],
+                "loss_masks": [[1], [1]],
+                "stop_reasons": ["continue", "eos"],
+                "rollout_logprobs": [[-0.5], [-0.3]],
+                "rollout_metrics": {},
+                "trajectory_ids": [tid, tid],
+                "is_last_step": [False, True],
+            },
+            uid=uid,
+            global_step_when_scheduled=trainer.global_step,
+        )
+
+    trained = {}
+
+    def convert_to_training_input(generator_output, uids):
+        trained["rows"] = len(generator_output["response_ids"])
+        return _stub_training_input()
+
+    monkeypatch.setattr(trainer, "convert_to_training_input", convert_to_training_input)
+    trainer.convert_generation_group_mini_batch_to_training_input([two_turns("uid-0", 1.0), two_turns("uid-1", 0.0)])
+
+    assert trained["rows"] == 2
+    assert trainer._batch_trajectory_ids == [TrajectoryID("uid-0", 0), TrajectoryID("uid-1", 0)]

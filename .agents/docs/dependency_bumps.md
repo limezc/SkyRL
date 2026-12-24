@@ -26,12 +26,19 @@ Every CUDA extension wheel is built for one torch version, so these move togethe
 The new TE-torch build means a torch bump needs the full Transformer Engine test matrix below,
 including the B200 MXFP8 rows.
 
-torch also pins an exact `nvidia-cudnn-cu13`. When the image puts an older cuDNN on `LD_LIBRARY_PATH`,
-cuDNN's sublibraries resolve to it and the first cuDNN op fails with
-`CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED`. TEMPORARY until the images are rebuilt without the system
-cuDNN (#2636): `skyrl/backends/skyrl_train/patches/cudnn/preload.py` loads them from the wheel, and
+torch also pins an exact `nvidia-cudnn-cu13`. The Megatron image has no system cuDNN, so torch and
+Transformer Engine load only the wheel's copy. When a host has another cuDNN that the dynamic loader can
+find, cuDNN's sublibraries resolve to it and the first cuDNN op fails with
+`CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED`.
 `tests/backends/skyrl_train/gpu/gpu_ci/megatron/test_megatron_vlm_init.py::test_vlm_sft_hf_parity`
-(a `Conv3d` through cuDNN) exercises it.
+(a `Conv3d` through cuDNN) exercises this.
+
+Transformer Engine searches for the cuDNN wheel only under `sysconfig.get_path("purelib")`. Under
+`uv run --with`, that is an overlay env without the wheel, so on a host with no system cuDNN the TE import
+fails with `cudnn shared object not found.` TEMPORARY until TE searches `sys.path`:
+`skyrl/backends/skyrl_train/patches/cudnn/preload.py` then sets `CUDNN_HOME` to the wheel and preloads it.
+`tests/tinker/skyrl_train/test_create_model_retry_megatron.py` (run by
+`ci/gpu_ci_run_tinker_skyrl_backend.sh`, which uses `--with`) exercises this.
 
 ## Megatron-related bumps
 

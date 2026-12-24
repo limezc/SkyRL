@@ -39,6 +39,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
     _clear_mtp_hybrid_pattern,
     _convert_moe_experts_lora_to_vllm,
     freeze_dsa_indexer,
+    freeze_moe_expert_bias,
     freeze_moe_router,
     gdn_in_proj_lora_is_safe,
     get_model_config,
@@ -158,6 +159,7 @@ from skyrl.env_vars import SKYRL_MEGATRON_RANDOM_INIT, SKYRL_WORKER_NCCL_TIMEOUT
 from skyrl.tinker import types
 from skyrl.train.config.config import MegatronDDPConfig, get_config_as_dict
 from skyrl.train.dataset.replay_buffer import Experience
+from skyrl.train.fused_lm_head import FusedLmHeadBackend
 from skyrl.train.utils.utils import update_model_config
 from skyrl.utils.tok import get_tokenizer
 
@@ -866,10 +868,16 @@ class MegatronWorker:
                 # GPTModel reads/writes gather_output and sequence_parallel on its
                 # output_layer; an adapter-wrapped one must answer for its base linear.
                 enable_output_layer_attr_passthrough(lora_model)
+                # LoRA trains adapters only. The expert bias is base-model state that the
+                # adapter-only sync never sends to vLLM and LoRA checkpoints never save, so
+                # letting it move would make training and rollouts route differently.
+                freeze_moe_expert_bias(lora_model)
 
                 return lora_model
 
             self.provider.register_pre_wrap_hook(lora_pre_wrap_hook)
+            if self._rank == 0 and getattr(self.provider, "moe_router_enable_expert_bias", False):
+                logger.info("LoRA: freezing the MoE expert bias, so routing stays as loaded")
 
         default_ddp_config = DistributedDataParallelConfig()
         if wrap_with_ddp:
@@ -1010,8 +1018,13 @@ class MegatronWorker:
         # host: build_rank_microbatch selects this rank's rows/slots, and the upload widens to int32.
         routes = experience.rollout_expert_indices if self.enable_router_replay else None
         if scores_only:
-            # Sample-support replay validates loss-active targets against the captured support.
-            loss = LossTensors(loss_mask=experience.loss_mask if self.enable_sample_support_replay else None)
+            # Sparse scoring and sample-support replay both derive active rows from this mask.
+            # Forward-only sparse scoring is opt-in: without the mask the pass stays dense.
+            reads_loss_mask = self.enable_sample_support_replay or (
+                self.cfg.fused_lm_head_logprob_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
+                and self.cfg.fused_lm_head_block_sparse_forward_only
+            )
+            loss = LossTensors(loss_mask=experience.loss_mask if reads_loss_mask else None)
         else:
             loss = LossTensors(
                 old_action_log_probs=experience.action_log_probs,

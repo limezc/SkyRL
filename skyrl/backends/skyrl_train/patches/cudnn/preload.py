@@ -1,20 +1,26 @@
-"""Load cuDNN's sublibraries from the ``nvidia-cudnn`` wheel when an older cuDNN is on ``LD_LIBRARY_PATH``.
+"""Let Transformer Engine find the ``nvidia-cudnn`` wheel when ``uv run --with`` hides it.
 
-cuDNN loads its engine sublibraries (``libcudnn_engines_runtime_compiled.so.9`` and the rest) with ``dlopen``
-on first use. Those lookups search ``LD_LIBRARY_PATH`` before the wheel's own directory (the sublibraries'
-``DT_RUNPATH=$ORIGIN`` comes after it). An image that puts an older cuDNN on ``LD_LIBRARY_PATH`` (e.g.
-``/opt/cudnn/lib`` in the SkyRL Megatron image) then mixes versions: torch 2.14 loads cuDNN 9.24 from the
-wheel, the sublibraries resolve to the image's copy, and the first cuDNN op fails with ``Unable to load any
-of {libcudnn_engines_runtime_compiled.so.9.24.0, ...}`` and ``CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED``
-(e.g. the ``Conv3d`` patch embedding of Qwen-VL vision towers).
+Transformer Engine (TE) loads cuDNN at ``import transformer_engine``. It searches ``CUDNN_HOME``,
+``CUDNN_PATH``, ``CUDA_HOME``, ``CUDA_PATH``, ``/usr/local/cuda`` and ``LD_LIBRARY_PATH`` first, and then
+only ``<purelib>/nvidia``, where ``purelib`` is ``sysconfig.get_path("purelib")``. Under
+``uv run --with <pkg>``, Python runs from an overlay env: ``purelib`` is the overlay's site-packages, which
+holds only the ``--with`` packages, and the project env (with the cuDNN wheel) is reachable only through
+``sys.path``. On a host with no system cuDNN (e.g. the SkyRL Megatron image), the import then fails with
+``RuntimeError: cudnn shared object not found.``
 
-When ``LD_LIBRARY_PATH`` holds such a cuDNN, this loads every ``libcudnn*.so.9`` from the wheel up front
-with ``RTLD_GLOBAL``, so cuDNN's later ``dlopen`` calls resolve by soname to the already-loaded copies.
-``skyrl.backends.skyrl_train`` calls it on package import, before any cuDNN op in trainer workers and vLLM's
-worker processes.
+In that case, this sets ``CUDNN_HOME`` to the wheel's directory, so that TE's first search finds it, and
+loads every ``libcudnn*.so.9`` of the wheel with ``RTLD_GLOBAL``. ``CUDNN_HOME`` alone is not enough: TE
+then loads only ``libcudnn.so.9``, and ``libtransformer_engine.so`` fails to load ``libcudnn_graph.so.9``.
+torch loads the same wheel, so the process holds one cuDNN. ``skyrl.backends.skyrl_train`` calls this on
+package import, before the first TE import in the driver and in every Ray worker.
 
-TEMPORARY: delete this module (and its call in ``skyrl.backends.skyrl_train``) once the Megatron images
-are rebuilt without the system cuDNN (NovaSky-AI/SkyRL#2636).
+Child processes inherit ``CUDNN_HOME``, but a child can run from a different env. So this records the value
+it set in ``SKYRL_CUDNN_HOME_FROM_WHEEL``, and a child drops an inherited ``CUDNN_HOME`` that equals it
+before it decides again. A ``CUDNN_HOME`` or ``CUDNN_PATH`` that the user set is never changed.
+
+TEMPORARY: delete this module (and its call in ``skyrl.backends.skyrl_train``) when TE searches
+``sys.path`` for the cuDNN wheel (check ``_load_cuda_library_from_python`` in
+``transformer_engine/common/__init__.py``).
 """
 
 import ctypes
@@ -23,8 +29,12 @@ import importlib.util
 import logging
 import os
 import sys
+import sysconfig
 
 logger = logging.getLogger(__name__)
+
+# Records the CUDNN_HOME value that this module set, so a child process can tell it from a user's value.
+MARKER_ENV = "SKYRL_CUDNN_HOME_FROM_WHEEL"
 
 # libcudnn first, then the graph library the others depend on, then the engines.
 _LOAD_ORDER = (
@@ -39,13 +49,21 @@ _LOAD_ORDER = (
     "libcudnn_adv.so.9",
 )
 
+# The layouts that TE's `_load_cuda_library_from_python("cudnn")` globs under `<purelib>/nvidia`.
+_TE_PURELIB_PATTERNS = (
+    "cu13/cudnn/lib/lib*.so.*[0-9]",
+    "cu13/lib/libcudnn*.so.*[0-9]",
+    "cudnn/lib/lib*.so.*[0-9]",
+    "cuda_cudnn/lib/lib*.so.*[0-9]",
+)
+
 
 def _is_linux() -> bool:
     return sys.platform.startswith("linux")
 
 
 def _wheel_cudnn_lib_dir() -> str | None:
-    """The ``lib`` directory of the installed ``nvidia-cudnn`` wheel, if any."""
+    """The ``lib`` directory of the ``nvidia-cudnn`` wheel on ``sys.path``, if any."""
     spec = importlib.util.find_spec("nvidia.cudnn") if importlib.util.find_spec("nvidia") else None
     if spec is None or not spec.submodule_search_locations:
         return None
@@ -56,26 +74,17 @@ def _wheel_cudnn_lib_dir() -> str | None:
     return None
 
 
+def _te_finds_cudnn_in_purelib() -> bool:
+    """Whether TE's own wheel search (under ``purelib`` only) finds a cuDNN."""
+    nvidia_dir = os.path.join(sysconfig.get_path("purelib"), "nvidia")
+    return any(glob.glob(os.path.join(nvidia_dir, pattern)) for pattern in _TE_PURELIB_PATTERNS)
+
+
 def _wheel_libraries(lib_dir: str) -> list[str]:
     """The wheel's ``libcudnn*.so.9`` in load order."""
     present = {os.path.basename(p): p for p in glob.glob(os.path.join(lib_dir, "libcudnn*.so.9"))}
     ordered = [present.pop(name) for name in _LOAD_ORDER if name in present]
     return ordered + sorted(present.values())
-
-
-def _real_dirs(paths: list[str]) -> set[str]:
-    """Directories the given files resolve to (wheel files may be symlinks into a package cache)."""
-    return {os.path.dirname(os.path.realpath(p)) for p in paths}
-
-
-def _foreign_cudnn_on_ld_library_path(wheel_dirs: set[str]) -> list[str]:
-    """``LD_LIBRARY_PATH`` entries holding a ``libcudnn*.so.9`` that is not the wheel's."""
-    foreign = []
-    for entry in filter(None, os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep)):
-        libs = glob.glob(os.path.join(entry, "libcudnn*.so.9"))
-        if libs and not _real_dirs(libs) <= wheel_dirs:
-            foreign.append(entry)
-    return foreign
 
 
 def _loaded_cudnn_dirs(maps_path: str = "/proc/self/maps") -> set[str]:
@@ -89,27 +98,39 @@ def _loaded_cudnn_dirs(maps_path: str = "/proc/self/maps") -> set[str]:
     return {os.path.dirname(p) for p in paths if p.startswith("/")}
 
 
-def preload_cudnn() -> list[str]:
-    """Load the wheel's ``libcudnn*.so.9`` with ``RTLD_GLOBAL`` if needed. Returns the paths loaded.
+def _drop_inherited_cudnn_home() -> None:
+    """Remove a ``CUDNN_HOME`` that this module set in a parent process."""
+    inherited = os.environ.pop(MARKER_ENV, None)
+    if inherited is not None and os.environ.get("CUDNN_HOME") == inherited:
+        del os.environ["CUDNN_HOME"]
 
-    A no-op off Linux, without the ``nvidia-cudnn`` wheel, when no other cuDNN is on ``LD_LIBRARY_PATH``,
-    and when cuDNN is already loaded from outside the wheel (the process uses a different cuDNN, and
-    loading the wheel's next to it would mix versions).
+
+def preload_cudnn() -> list[str]:
+    """Point TE at the cuDNN wheel and load it with ``RTLD_GLOBAL`` if TE cannot find it. Returns the paths loaded.
+
+    A no-op off Linux, after TE is imported, without the ``nvidia-cudnn`` wheel, when the user set
+    ``CUDNN_HOME`` or ``CUDNN_PATH``, when TE's own search finds the wheel (a plain ``uv run``), and when
+    cuDNN is already loaded from outside the wheel.
     """
-    if not _is_linux():
+    if not _is_linux() or "transformer_engine" in sys.modules:
         return []
+    _drop_inherited_cudnn_home()
     lib_dir = _wheel_cudnn_lib_dir()
     if lib_dir is None:
         return []
-    libraries = _wheel_libraries(lib_dir)
-    wheel_dirs = _real_dirs(libraries) | {os.path.realpath(lib_dir)}
-    foreign = _foreign_cudnn_on_ld_library_path(wheel_dirs)
-    if not foreign:
+    if os.environ.get("CUDNN_HOME") or os.environ.get("CUDNN_PATH"):
         return []
-    other_loaded = _loaded_cudnn_dirs() - wheel_dirs
+    if _te_finds_cudnn_in_purelib():
+        return []
+    libraries = _wheel_libraries(lib_dir)
+    wheel_dirs = {os.path.dirname(os.path.realpath(p)) for p in libraries} | {os.path.realpath(lib_dir)}
+    other_loaded = {os.path.realpath(d) for d in _loaded_cudnn_dirs()} - wheel_dirs
     if other_loaded:
         logger.warning(f"cuDNN is already loaded from {sorted(other_loaded)}; not preloading {lib_dir}")
         return []
+    cudnn_home = os.path.dirname(lib_dir)
+    os.environ["CUDNN_HOME"] = cudnn_home
+    os.environ[MARKER_ENV] = cudnn_home
     loaded = []
     for path in libraries:
         try:
@@ -118,7 +139,5 @@ def preload_cudnn() -> list[str]:
             logger.warning(f"Could not preload {path}: {e}")
             continue
         loaded.append(path)
-    logger.info(
-        f"Preloaded {len(loaded)} cuDNN libraries from {lib_dir} (another cuDNN is on LD_LIBRARY_PATH: {foreign})"
-    )
+    logger.info(f"Set CUDNN_HOME={cudnn_home} and preloaded {len(loaded)} cuDNN libraries (not under purelib)")
     return loaded

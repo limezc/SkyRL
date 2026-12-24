@@ -34,8 +34,9 @@ class TokenStack:
     url: str
     http: aiohttp.ClientSession
 
-    async def create(self) -> dict:
-        async with self.http.post(f"{self.url}/trajectories", json={}) as response:
+    async def create(self, meta: dict | None = None) -> dict:
+        body = {} if meta is None else {"meta": meta}
+        async with self.http.post(f"{self.url}/trajectories", json=body) as response:
             return await response.json()
 
     async def finish(self, trajectory_id: str, annotations: dict | None = None) -> dict:
@@ -190,6 +191,23 @@ async def test_a_continued_conversation_extends_the_previous_tokens() -> None:
         graph = stack.server.trajectories[created["id"]].graph
         (path,) = graph.paths()
         assert [graph.nodes[i].author for i in path] == ["client", "model", "client", "model"]
+
+
+@pytest.mark.parametrize(
+    "meta_salt, body_salt, sent",
+    [(None, None, None), ("v7", None, "v7"), ("v7", "own", "own"), (None, "own", "own")],
+    ids=["none", "the trajectory's", "the request's wins", "only the request's"],
+)
+async def test_each_call_is_salted_with_its_requests_salt_else_its_trajectorys(
+    meta_salt: str | None, body_salt: str | None, sent: str | None
+) -> None:
+    """A request's salt wins; an installed agent forwards no body fields, so its salt comes with the trajectory."""
+    async with token_stack() as stack:
+        created = await stack.create(None if meta_salt is None else {"cache_salt": meta_salt})
+        extra = {} if body_salt is None else {"extra_body": {"cache_salt": body_salt}}
+        await converse(client(created["base_url"]), "hi", "more", **extra)
+
+        assert [request.get("cache_salt") for request in stack.engine.requests] == [sent, sent]
 
 
 class PromptRecordingRenderer(FakeRenderer):

@@ -64,6 +64,7 @@ All endpoints are under `/api/v1/`. Requests are async -- submit via POST, get a
 | `/training_runs/{unique_id}/checkpoints/weights/{checkpoint_id}` | DELETE | Delete a saved training checkpoint archive from disk |
 | `/training_runs/{unique_id}/checkpoints/sampler_weights/{checkpoint_id}` | DELETE | Delete a saved sampler checkpoint archive from disk |
 | `/retrieve_future` | POST | Long-poll for async result (300s timeout) |
+| `/sessions/{session_id}/finish` | POST | End a session and queue its models for the next cleanup pass. Safe to retry. |
 | `/healthz` | GET | Liveness check |
 
 ## SDK compatibility

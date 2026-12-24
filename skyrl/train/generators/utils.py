@@ -318,6 +318,26 @@ def _concat_optional_field(
     return _flatten_field(generator_outputs, key)
 
 
+def _pad_routeless_outputs(generator_outputs: List[GeneratorOutput]) -> List[GeneratorOutput]:
+    """Give each output that trains nothing and carries no routes one dummy route per row, shaped as another's.
+
+    A generator composes its output per call, and one whose rollouts all failed has no routes to pad with; the
+    fully-async trainer concatenates one call per group. Those rows need no routes of their own (no loss depends
+    on them; the trainer pads a short route with distinct experts), only the batch's ``[layers, topk]``.
+    """
+    shaped = next((routes[0] for output in generator_outputs if (routes := output.get("rollout_expert_indices"))), None)
+    if shaped is None:
+        return generator_outputs
+    dummy = np.broadcast_to(np.arange(shaped.shape[-1], dtype=shaped.dtype), (1, *shaped.shape[1:])).copy()
+    padded = []
+    for output in generator_outputs:
+        trains = any(any(mask) for mask in output["loss_masks"])
+        if output.get("rollout_expert_indices") is None and not trains:
+            output = {**output, "rollout_expert_indices": [dummy] * len(output["response_ids"])}
+        padded.append(output)
+    return padded
+
+
 def _last_step_only(
     values: Optional[Union[list, Dict[str, list]]], is_last_step: Optional[List[bool]]
 ) -> Optional[Union[list, Dict[str, list]]]:
@@ -352,6 +372,7 @@ def concatenate_generator_outputs(
         support_scores_expected: If True, that support must carry the sampler's member logprobs.
     """
     assert len(generator_outputs) > 0
+    generator_outputs = _pad_routeless_outputs(generator_outputs)
     # Per-token side channels must be populated consistently across batches.
     for all_or_nothing_field in (
         "rollout_logprobs",

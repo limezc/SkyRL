@@ -32,7 +32,7 @@ JSON, not compressed. Records are only the top-level `*.json.zst` files, so the
 | `run` | string | the run's id (e.g. the W&B run id) |
 | `phase` | string | `train` or `eval` |
 | `step` | int | the global step |
-| `rows` | array | one per trajectory attempt opened in this step and phase (below) |
+| `rows` | array | one per trajectory attempt the step consumed in this phase (below): opened during the step, or, under the fully-async trainer, of a group the step trained or dropped |
 
 A row:
 

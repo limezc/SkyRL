@@ -1371,6 +1371,18 @@ async def session_heartbeat(
     return SessionHeartbeatResponse()
 
 
+@app.post("/api/v1/sessions/{session_id}/finish")
+async def finish_session(session_id: str, request: Request, session: AsyncSession = Depends(get_session)):
+    """Queue the session's models for the next engine cleanup pass."""
+    async with request.app.state.db_write_lock:
+        session_db = await session.get(SessionDB, session_id)
+        if session_db is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        if session_db.status == "active":
+            session_db.status = "finishing"
+            await session.commit()
+
+
 @app.post("/api/v1/create_sampling_session", response_model=CreateSamplingSessionResponse)
 async def create_sampling_session(request: CreateSamplingSessionRequest, session: AsyncSession = Depends(get_session)):
     """Create a new sampling session within an existing session."""
@@ -1420,7 +1432,7 @@ async def create_model(request: CreateModelRequest, session: AsyncSession = Depe
     """Create a new model, optionally with a LoRA adapter."""
     # Validate session exists
     session_db = await session.get(SessionDB, request.session_id)
-    if session_db is None:
+    if session_db is None or session_db.status != "active":
         raise HTTPException(status_code=404, detail="Session not found")
 
     model_id = f"model_{uuid4().hex[:8]}"

@@ -319,6 +319,8 @@ skyrl_kimi_k25_lora = "skyrl.backends.skyrl_train.patches.vllm_kimi_k25_lora:vll
 skyrl_beam_lora = "skyrl.backends.skyrl_train.patches.vllm.patch_beam_lora:vllm_general_plugin"
 # Serves Qwen4 (qwen4_moe) with vLLM's Qwen4Exp classes; vLLM only registers the Qwen4Exp architecture names.
 skyrl_qwen4_moe = "skyrl.backends.skyrl_train.patches.vllm.patch_qwen4_moe:vllm_general_plugin"
+# Links FlashInfer's JIT headers to a stable copy, not the per-process venv (TEMPORARY; see the module docstring).
+skyrl_flashinfer_stable_headers = "skyrl.backends.skyrl_train.patches.flashinfer.stable_export_headers:vllm_general_plugin"
 
 [tool.uv]
 # Resolve only the Linux architectures covered by the CUDA wheels, plus the

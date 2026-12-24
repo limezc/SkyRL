@@ -6,7 +6,6 @@ import sys
 
 import ray
 import asyncio
-import yaml
 from loguru import logger
 
 from skyrl.train.utils import validate_cfg
@@ -17,8 +16,7 @@ from skyrl.integration.harbor.harbor_generator import HarborGenerator
 from skyrl.integration.harbor.dataset import HarborTaskDataset
 from .main_harbor import (
     HarborSkyRLConfig,
-    HARBOR_DEFAULT_CONFIG,
-    _deep_merge,
+    load_harbor_trial_config,
 )
 
 
@@ -106,10 +104,7 @@ def skyrl_entrypoint(cfg):
 def main() -> None:
     cfg = HarborSkyRLConfig.from_cli_overrides(sys.argv[1:])
 
-    # Load harbor defaults and merge CLI overrides on top
-    with open(HARBOR_DEFAULT_CONFIG) as f:
-        defaults = yaml.safe_load(f)
-    cfg.harbor_trial_config = _deep_merge(defaults, cfg.harbor_trial_config)
+    cfg.harbor_trial_config = load_harbor_trial_config(cfg.harbor_trial_config)
 
     validate_cfg(cfg)
     if cfg.trainer.algorithm.max_seq_len is None:

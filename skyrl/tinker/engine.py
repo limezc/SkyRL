@@ -700,7 +700,7 @@ class TinkerEngine:
         return types.UnloadModelOutput(model_id=model_id, status="unloaded")
 
     def cleanup_stale_sessions(self) -> int:
-        """Cleanup sessions with no recent heartbeat and unload their models.
+        """Unload models for explicitly finished sessions and sessions with no recent heartbeat.
 
         Returns:
             Number of models unloaded
@@ -709,11 +709,10 @@ class TinkerEngine:
         unloaded_count = 0
 
         with Session(self.db_engine) as session:
-            # Find stale sessions (active sessions with heartbeat older than cutoff)
             stale_sessions = session.exec(
                 select(SessionDB).where(
-                    SessionDB.status == "active",
-                    SessionDB.last_heartbeat_at < cutoff,
+                    (SessionDB.status == "finishing")
+                    | ((SessionDB.status == "active") & (SessionDB.last_heartbeat_at < cutoff))
                 )
             ).all()
 

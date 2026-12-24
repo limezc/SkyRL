@@ -25,8 +25,11 @@ the reference MTP gradient saved in their place, to each layout, so every rank c
 TE has no fp32 attention under CP, so the core attention runs in fp16 on both sides; everything else is fp32. The
 policy loss gets zero advantages, so its gradient is exactly zero and the draft loss is the only gradient source.
 
+The file carries ``pytest.mark.h100`` and runs in the H100 CI: TE's fused attention takes the packed layout only on
+sm90+, so on older GPUs (the L4 CI nodes) only the FlashAttention half can run.
+
 Run (needs 4 GPUs on one node)::
-    uv run --isolated --extra dev --extra megatron pytest -s -vvv \
+    uv run --isolated --extra dev --extra megatron pytest -s -vvv -m h100 \
       tests/backends/skyrl_train/gpu/gpu_ci/megatron/test_mtp_draft_loss_tp_pp_cp.py
 """
 
@@ -104,6 +107,11 @@ SPLITS = {"one_microbatch": ([[0, 1, 2, 3]], 0), "per_sample": ([[0], [1], [2], 
 # The interleaved (VPP) schedule needs at least PP microbatches.
 CASES = [(layout, split) for layout in PARALLEL_LAYOUTS for split in SPLITS if layout[3] == 1 or split == "per_sample"]
 LAYOUTS = list(dict.fromkeys(layout for layout, _ in CASES))
+
+# H100 only: Transformer Engine's fused attention takes packed (THD) inputs only on sm90+ (fused_attn.cpp, the
+# qkv-format check of F16_arbitrary_seqlen), so the fused cases cannot run on the L4 (sm89) CI nodes.
+pytestmark = pytest.mark.h100
+
 ATTENTION_BACKENDS = (AttnBackend.fused, AttnBackend.flash)
 # The distribution draft loss runs only without PP / CP and on materialized logits.
 DISTRIBUTION_LAYOUT = (2, 1, 1, 1)

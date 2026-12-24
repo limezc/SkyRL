@@ -243,7 +243,6 @@ The Harbor config template (`harbor_trial_config/default.yaml`) maps directly to
 ```yaml
 agent:
   name: terminus-2                    # Which Harbor agent to use
-  override_timeout_sec: 1200          # Time (seconds) given for a single Trial to run
   kwargs:
     max_turns: 32                     # Max agent iterations per trial
     collect_rollout_details: true     # Required for SkyRL to extract training data
@@ -281,14 +280,23 @@ agent:
 ```yaml
 environment:
   type: daytona                       # Sandbox provider
-  override_cpus: 1
-  override_memory_mb: 1024
   kwargs:
     auto_stop_interval_mins: 30       # Daytona-specific: minutes of inactivity before sandbox auto-stops
     # sandbox_timeout_secs: 1800      # Modal-specific: sandbox timeout
 
 verifier:
   disable: false                      # Set to true to skip verification (debugging)
+```
+
+### Task Resources and Timeouts
+
+Each task's `task.toml` sets its sandbox resources and its agent time limit. No override is set by default, so those values apply; a task that sets no agent time limit runs without one. To replace a value for every task of a run, pass the override on the command line:
+
+```bash
+harbor_trial_config.agent.override_timeout_sec=1200 \
+harbor_trial_config.environment.override_cpus=1 \
+harbor_trial_config.environment.override_memory_mb=1024 \
+harbor_trial_config.environment.override_storage_mb=1024
 ```
 
 ### LLM Request Settings
